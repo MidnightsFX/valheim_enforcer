@@ -117,6 +117,8 @@ namespace ValheimEnforcer.modules.character {
         private sealed class FullSaveMessage : Message {
             public string RawYaml;
             public long Sender;
+            // ValConfig.LargeCustomDataBytes, captured on the main thread for the same reason as the policies.
+            public int LargeKeyBytes;
             // Who the SERVER believes this peer is, resolved from the socket at connect time. The payload
             // carries its own HostID/Name, but those are written by the client and are not evidence of
             // anything - see the identity check in Apply.
@@ -294,7 +296,7 @@ namespace ValheimEnforcer.modules.character {
         /// caller had, so the platform prefix is dropped here and the tables keyed on this compare without case.
         /// Null when either half is missing.
         /// </summary>
-        private static string CanonicalKey(string id, string name) {
+        internal static string CanonicalKey(string id, string name) {
             if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(name)) { return null; }
             return PlatformIds.Normalize(id) + "/" + name;
         }
@@ -334,6 +336,23 @@ namespace ValheimEnforcer.modules.character {
         // Main-thread API
         // ---------------------------------------------------------------------------------------------
 
+        // Character, then key: one warning each per run is enough to act on.
+        private static readonly ConcurrentDictionary<string, byte> warnedLargeKeys = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Thread-safe. Names the player custom-data keys too large for incremental updates: the client holds
+        /// them back (CharacterDeltaTracker.DiffCustomData), so the server's copy only moves with full saves.
+        /// </summary>
+        internal static void WarnLargeCustomData(DataObjects.Character c, int thresholdBytes) {
+            if (c?.PlayerCustomData == null || thresholdBytes <= 0) { return; }
+            foreach (KeyValuePair<string, string> kvp in c.PlayerCustomData) {
+                int bytes = CharacterDeltaTracker.Utf8BytesOver(kvp.Value, thresholdBytes);
+                if (bytes == 0) { continue; }
+                if (!warnedLargeKeys.TryAdd(CanonicalKey(c.HostID, c.Name) + "|" + kvp.Key, 0)) { continue; }
+                Logger.LogWarning($"{c.Name} ({c.HostID}) has a {bytes / 1024} KB player custom data key '{kvp.Key}', too large for incremental updates, so the server's copy of it only changes with full saves. If the mod that owns it keeps it current itself, add its prefix to PlayerCustomDataPassthroughPrefixes.");
+            }
+        }
+
         /// <summary>Persist a full character save received from a client. The raw YAML is parsed and
         /// written on the worker thread, so the caller does no serialization work.</summary>
         internal static void SubmitFullSave(string rawYaml, long sender, string senderAccountId, string senderCharacterName,
@@ -345,6 +364,7 @@ namespace ValheimEnforcer.modules.character {
             Enqueue(new FullSaveMessage {
                 RawYaml = rawYaml,
                 Sender = sender,
+                LargeKeyBytes = ValConfig.LargeCustomDataBytes,
                 SenderAccountId = senderAccountId,
                 SenderCharacterName = senderCharacterName,
                 NewCharacterPolicy = newCharacterPolicy,
@@ -832,6 +852,7 @@ namespace ValheimEnforcer.modules.character {
                     // And the known-text keys a mod owns, for the same reasons and on the same terms -
                     // including scrubbing the copies saves written before this rule existed still carry.
                     compat.CompatKnownTexts.StripPassthroughKeys(c.Progress?.KnownTexts);
+                    WarnLargeCustomData(c, full.LargeKeyBytes);
 
                     key = KeyFor(c.HostID, c.Name);
                     // The incoming save replaces everything EXCEPT the confiscated list, which the server owns:
@@ -841,9 +862,9 @@ namespace ValheimEnforcer.modules.character {
                     Entry existingEntry = GetOrLoadEntry(key, c.HostID, c.Name, out LoadState state);
                     DataObjects.Character existing = existingEntry?.Character;
                     c.ConfiscatedItems = existing?.ConfiscatedItems ?? new List<PackedItem>();
-                    int appended = c.MergeConfiscatedItems(reported);
-                    if (appended > 0) {
-                        Logger.LogInfo($"Recorded {appended} newly confiscated item(s) for {c.Name}.");
+                    List<PackedItem> appended = c.MergeConfiscatedItems(reported);
+                    if (appended.Count > 0) {
+                        Logger.LogWarning($"{c.Name} ({c.HostID}) had {appended.Count} item(s) confiscated: {DataObjects.Character.DescribeConfiscations(appended)}");
                     }
                     // The skill-reduction record and any pending restore are server-owned the same way, and for
                     // the same reason: the client reports what it lowered this session, and never decides what

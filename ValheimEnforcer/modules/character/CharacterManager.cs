@@ -484,38 +484,22 @@ namespace ValheimEnforcer.modules.character {
                 ProgressionSync.ResetForNewCharacter(PlayerName);
             }
 
-            // Base enforcement runs on every join. On a *dirty* reconnect the server save can be up to one
-            // delta window stale, so an admin may opt into leniency (ItemRemovalForDirtyReconnection) to avoid
-            // confiscating items a crash victim legitimately gained in that window. Default keeps removal on for
-            // every join — a forced-dirty disconnect cannot be used to bypass confiscation.
-            bool skipRemovalForDirty = savableChar.LastDisconnect == DisconnectionState.DirtyDisconnect
-                                       && ValConfig.ItemRemovalForDirtyReconnection.Value;
+            // On a *dirty* reconnect the server save can be up to one delta window stale. An admin may opt into
+            // leniency on removal (ItemRemovalForDirtyReconnection) so a crash victim keeps items gained in that
+            // window; the default keeps removal on, so a forced-dirty disconnect cannot bypass confiscation.
+            // Handing back is skipped by default (ItemReturnForDirtyReconnection), since it risks duping items
+            // consumed in that window - and putting a changed item back to its saved copy is a hand-back too.
+            bool dirty = savableChar.LastDisconnect == DisconnectionState.DirtyDisconnect;
+            bool skipRemovalForDirty = dirty && ValConfig.ItemRemovalForDirtyReconnection.Value;
+            bool suppressReturnForDirty = dirty && !ValConfig.ItemReturnForDirtyReconnection.Value;
             if (enforce && ValConfig.RemoveNontrackedItemsFromJoiningPlayers.Value && !skipRemovalForDirty) {
                 // A new character's removals were already recorded by the new-character strip, so this pass
                 // must not record them a second time; for a returning character it is the only recorder.
-                ReconcilePlayerToCharacter(player, savableChar, recordConfiscation: !isNewCharacter, "Join validation");
+                ReconcilePlayerToCharacter(player, savableChar, recordConfiscation: !isNewCharacter, "Join validation",
+                    ItemRules(handBackAllowed: !suppressReturnForDirty, dirty));
             }
-
-            // Base restoration runs on every join. On a *dirty* reconnect the save can be stale, so restoring
-            // "missing" items risks duping items the player consumed in the last (unsaved) delta window; default
-            // skips restore on a dirty reconnect unless the admin opts in (ItemReturnForDirtyReconnection).
-            bool suppressReturnForDirty = savableChar.LastDisconnect == DisconnectionState.DirtyDisconnect
-                                          && !ValConfig.ItemReturnForDirtyReconnection.Value;
             if (enforce && ValConfig.AddMissingItemsFromPlayerServerSave.Value && !suppressReturnForDirty) {
-                Logger.LogDebug("Checking to restore player items.");
-                List<Tuple<string, int>> prefablist = new List<Tuple<string, int>>();
-                foreach(ItemDrop.ItemData item in player.m_inventory.GetAllItems()) {
-                    if (!PackedItem.TryPrefabName(item, out string heldPrefab)) { continue; }
-                    prefablist.Add(new Tuple<string, int>(heldPrefab, item.m_stack));
-                    }
-                foreach (DataObjects.PackedItem item in savableChar.PlayerItems) {
-                    if (item == null) { continue; }
-                    Tuple<string, int> searcher = new Tuple<string, int>(item.prefabName, item.m_stack);
-                    if (!prefablist.Contains(searcher)) {
-                        Logger.LogInfo($"Adding missing item to players inventory: {item.prefabName}x{item.m_stack}");
-                        item.AddToInventory(player, false);
-                    }
-                }
+                RestoreMissingItems(player, savableChar);
             }
             Logger.LogDebug($"Validated player items.");
 
@@ -642,7 +626,8 @@ namespace ValheimEnforcer.modules.character {
             if (sanitized.PlayerItems == null) { sanitized.PlayerItems = new List<PackedItem>(); }
 
             if (enforce) {
-                ReconcilePlayerToCharacter(player, sanitized, recordConfiscation: false, "Server first-save enforcement");
+                ReconcilePlayerToCharacter(player, sanitized, recordConfiscation: false, "Server first-save enforcement",
+                    ItemRules(handBackAllowed: true, dirty: false));
 
                 foreach (Skills.Skill skill in player.GetSkills().GetSkillList()) {
                     if (!sanitized.SkillLevels.TryGetValue(skill.m_info.m_skill, out float savedLevel)) { continue; }
@@ -757,7 +742,8 @@ namespace ValheimEnforcer.modules.character {
             // The live inventory still holds everything; ReconcilePlayerToCharacter strips it down to what the
             // record kept. recordConfiscation is false because Apply above already recorded every removal -
             // recording again would file two entries, with two ids, for one item.
-            ReconcilePlayerToCharacter(player, character, recordConfiscation: false, "New character");
+            ReconcilePlayerToCharacter(player, character, recordConfiscation: false, "New character",
+                ItemRules(handBackAllowed: true, dirty: false));
 
             // The record now holds the loadout; put the same thing in the hands of the player standing here.
             // Last, the same order Apply uses on the record: grant after strip. Ahead of ZeroLiveSkills it had
@@ -781,8 +767,9 @@ namespace ValheimEnforcer.modules.character {
         }
 
         /// <summary>
-        /// Brings a live player into line with a character record: removes items the record does not account
-        /// for, clamps skills down to it, and adopts its custom data.
+        /// Brings a live player's items into line with a character record: items the record holds a changed copy
+        /// of are put back to it in place (when the rules allow a repair), and items it does not account for are
+        /// removed.
         ///
         /// Deliberately NOT run on a respawn, where a death mod may legitimately have handed items back that
         /// the record cannot know about yet.
@@ -790,22 +777,22 @@ namespace ValheimEnforcer.modules.character {
         /// <paramref name="recordConfiscation"/> is false when the removals have already been recorded by
         /// whoever produced the record - the new-character strip, or the server's first-save enforcement.
         /// </summary>
-        internal static void ReconcilePlayerToCharacter(Player player, DataObjects.Character character, bool recordConfiscation, string reasonPrefix) {
+        internal static void ReconcilePlayerToCharacter(Player player, DataObjects.Character character, bool recordConfiscation, string reasonPrefix, JoinItemMatcher.Rules rules) {
             if (player == null || character == null) { return; }
             // The one place an item leaves a live player's inventory, so the master switch is checked here as well
             // as by each caller. Without it a new character's record, which keeps every item it arrived with,
             // would still lose the ones it cannot describe to ConfiscateUnidentifiableItems.
             if (!CharacterEnforcement.Enabled) { return; }
 
-            Dictionary<ItemDrop.ItemData, ItemValidatorResult> ValidatorResults = ValidateItems(player.m_inventory.GetAllItems(), character);
-            foreach (KeyValuePair<ItemDrop.ItemData, ItemValidatorResult> eval in ValidatorResults) {
-                if (eval.Value.Validated) { continue; }
-                Logger.LogInfo($"Removing item {PackedItem.Describe(eval.Key)}x{eval.Key.m_stack} from player {character.Name}. Validation message: {eval.Value.ValidationMessage}");
-                if (recordConfiscation) {
-                    character.AddConfiscatedItem(eval.Key, $"{reasonPrefix}: {eval.Value.ValidationMessage}");
+            foreach (KeyValuePair<ItemDrop.ItemData, JoinItemMatcher.Outcome> eval in ValidateItems(player.GetInventory().GetAllItems(), character, rules)) {
+                switch (eval.Value.Verdict) {
+                    case JoinItemMatcher.Verdict.Repair:
+                        RepairInPlace(player, eval.Key, eval.Value, character.Name);
+                        break;
+                    case JoinItemMatcher.Verdict.Confiscate:
+                        ConfiscateItem(player, eval.Key, eval.Value.Reason, character, recordConfiscation, reasonPrefix);
+                        break;
                 }
-                player.UnequipItem(eval.Key);
-                player.GetInventory().RemoveItem(eval.Key);
             }
         }
 
@@ -981,101 +968,152 @@ namespace ValheimEnforcer.modules.character {
             PersistAndPushCharacter(PlayerCharacter.HostID, PlayerCharacter);
         }
 
-        // Validate Item, stacksize, custom data, and quality
-        internal static Dictionary<ItemDrop.ItemData, ItemValidatorResult> ValidateItems(List<ItemDrop.ItemData> playerItems, DataObjects.Character savedChar) {
-            Dictionary<ItemDrop.ItemData, ItemValidatorResult> validationResults = new Dictionary<ItemDrop.ItemData, ItemValidatorResult>();
-            // A save that never had a playerItems key deserializes with the list null rather than empty.
-            List<DataObjects.PackedItem> savedItems = savedChar.PlayerItems ?? new List<DataObjects.PackedItem>();
-            Logger.LogInfo($"Player Items: {playerItems.Count} | SavedCharacter Items: {savedItems.Count}");
-            foreach (ItemDrop.ItemData item in playerItems) {
-                ValidationSummary ItemValidationSummary = new DataObjects.ValidationSummary();
-                validationResults.Add(item, new ItemValidatorResult() {
-                    CharacterItemRef = item,
-                });
-                string validationReason = "";
+        /// <summary>
+        /// The item rules as configured. <paramref name="handBackAllowed"/> is false on a join that may not hand
+        /// anything back: a repair puts back the saved copy of an item as surely as a restore does. On a dirty
+        /// reconnect durability is not checked, because a workbench repair only reaches the server with a full save.
+        /// </summary>
+        internal static JoinItemMatcher.Rules ItemRules(bool handBackAllowed, bool dirty) {
+            return new JoinItemMatcher.Rules {
+                ValidateCustomData = ValConfig.ValidateItemCustomData.Value,
+                ValidateDurability = ValConfig.ValidateItemDurability.Value && !dirty,
+                DurabilityVariance = ValConfig.ItemValidationDurabilityAllowedVariance.Value,
+                RepairAvailable = handBackAllowed && ValConfig.RepairChangedItemsInPlace.Value,
+            };
+        }
 
-                // An item with no resolvable ItemDrop prefab has no identity to compare: it was never written
-                // into the save (AddItemToPlayerItems skips it), so it can never match anything here either.
-                // Reading m_dropPrefab.name on one used to throw and take the whole validation pass down with
-                // it - which is the NullReferenceException that surfaced on modded servers. Default is to
-                // leave it alone and say so; ConfiscateUnidentifiableItems flips that for strict servers.
-                if (!PackedItem.TryPrefabName(item, out string itemPrefab)) {
+        /// <summary>Pairs every live item with the saved list and says what happens to it. Live items are packed
+        /// with their durability clamped, as the saved ones were, so an item whose real maximum a mod raises
+        /// compares against its saved copy on the same scale.</summary>
+        internal static List<KeyValuePair<ItemDrop.ItemData, JoinItemMatcher.Outcome>> ValidateItems(List<ItemDrop.ItemData> playerItems, DataObjects.Character savedChar, JoinItemMatcher.Rules rules) {
+            List<KeyValuePair<ItemDrop.ItemData, JoinItemMatcher.Outcome>> results = new List<KeyValuePair<ItemDrop.ItemData, JoinItemMatcher.Outcome>>();
+            List<ItemDrop.ItemData> trackable = new List<ItemDrop.ItemData>();
+            List<PackedItem> packed = new List<PackedItem>();
+            foreach (ItemDrop.ItemData item in playerItems) {
+                PackedItem live = PackedItem.From(item);
+                if (live == null) {
+                    // No ItemDrop prefab, so no identity to compare: it was never written into the save
+                    // (AddItemToPlayerItems skips it) and can never match anything here. Reading m_dropPrefab.name
+                    // on one used to throw and take the whole pass down on modded servers.
                     bool confiscate = ValConfig.ConfiscateUnidentifiableItems.Value;
                     Logger.LogWarning($"{PackedItem.Describe(item)} in {savedChar.Name}'s inventory has no ItemDrop prefab, so it cannot be validated. {(confiscate ? "Confiscating it (ConfiscateUnidentifiableItems is on)." : "Leaving it in place.")}");
-                    validationResults[item].Validated = !confiscate;
-                    validationResults[item].ValidationResult = ItemValidationSummary;
-                    if (confiscate) {
-                        validationResults[item].ValidationMessage = "Item has no ItemDrop prefab and cannot be validated.";
-                    }
+                    results.Add(new KeyValuePair<ItemDrop.ItemData, JoinItemMatcher.Outcome>(item, new JoinItemMatcher.Outcome {
+                        Verdict = confiscate ? JoinItemMatcher.Verdict.Confiscate : JoinItemMatcher.Verdict.Keep,
+                        Reason = "it has no ItemDrop prefab and cannot be validated",
+                    }));
                     continue;
                 }
-                Logger.LogDebug($"Checking player item: {itemPrefab}");
+                trackable.Add(item);
+                packed.Add(live);
+            }
 
-                foreach (DataObjects.PackedItem savedItem in savedItems) {
-                    if (savedItem == null) { continue; }
-                    if (savedItem.prefabName == itemPrefab && savedItem.m_stack == item.m_stack) {
-                        ItemValidationSummary.NameAndStackMatch = true;
-                        //Logger.LogDebug($"Matched {savedItem.prefabName} s:{savedItem.m_stack} q:{savedItem.m_quality} d:{savedItem.m_durability}");
+            Logger.LogInfo($"Player Items: {playerItems.Count} | SavedCharacter Items: {savedChar.PlayerItems?.Count ?? 0}");
+            JoinItemMatcher.Result match = JoinItemMatcher.Match(packed, savedChar.PlayerItems, rules);
+            for (int i = 0; i < trackable.Count; i++) {
+                results.Add(new KeyValuePair<ItemDrop.ItemData, JoinItemMatcher.Outcome>(trackable[i], match.Outcomes[i]));
+            }
+            return results;
+        }
 
-                        
-                        int quality = savedItem.m_quality;
-                        if (quality == 0) { quality = 1; }
-                        //Logger.LogDebug($"Checking Quality: {quality} == {item.m_quality}");
-                        if (quality == item.m_quality) {
-                            ItemValidationSummary.QualityMatch = true;
-                            validationReason += $"{quality} != {item.m_quality} ";
-                        }
+        /// <summary>
+        /// Hands back every saved item the player does not have, into the cell it was saved in when that is free.
+        /// One for one, and a live item that matches nothing better still accounts for a saved entry with its
+        /// prefab and stack, so a player whose changed copy was kept (removal off, or the dirty-reconnect leniency)
+        /// is not handed its twin as well. An item with no room goes on the confiscation list instead of the
+        /// ground, where anyone could take it, so an admin can return it once there is room.
+        /// </summary>
+        internal static void RestoreMissingItems(Player player, DataObjects.Character savableChar) {
+            if (player == null || savableChar?.PlayerItems == null || savableChar.PlayerItems.Count == 0) { return; }
+            List<PackedItem> live = new List<PackedItem>();
+            foreach (ItemDrop.ItemData item in player.GetInventory().GetAllItems()) {
+                PackedItem packed = PackedItem.From(item);
+                if (packed != null) { live.Add(packed); }
+            }
+            JoinItemMatcher.Result pairing = JoinItemMatcher.Match(live, savableChar.PlayerItems, new JoinItemMatcher.Rules {
+                ForRestore = true,
+                ValidateCustomData = ValConfig.ValidateItemCustomData.Value,
+            });
 
-                        // Validate item durability
-                        if (ValConfig.ValidateItemDurability.Value && item.m_durability <= (savedItem.m_durability - ValConfig.ItemValidationDurabilityAllowedVariance.Value) && item.m_durability >= (savedItem.m_durability + ValConfig.ItemValidationDurabilityAllowedVariance.Value)) {
-                            ItemValidationSummary.DurabilityMatch = false;
-                            validationReason += $"Durability mismatch. Expected {savedItem.m_durability} got {item.m_durability} ";
-                            Logger.LogDebug($"Item {itemPrefab} durability mismatch. Expected {savedItem.m_durability} got {item.m_durability} | {item.m_durability} >= {(savedItem.m_durability - ValConfig.ItemValidationDurabilityAllowedVariance.Value)} && {item.m_durability} <= {(savedItem.m_durability + ValConfig.ItemValidationDurabilityAllowedVariance.Value)}");
-                        } else {
-                            ItemValidationSummary.DurabilityMatch = true;
-                        }
-
-                        // Check all of the custom data
-                        ItemValidationSummary.CustomDataMatch = true;
-                        // A saved item's custom data is null when it had none - ServerCharactersImport leaves it
-                        // that way on purpose, and a save omits a null map so it reads back null. Null and empty
-                        // are the same thing here, as in PackedItem.CustomDataEquals: dereferencing it threw out
-                        // of join validation the moment the live copy carried any key at all, which EpicLoot
-                        // guarantees by stamping one onto every magic-capable item as it loads.
-                        if (ValConfig.ValidateItemCustomData.Value && item.m_customData != null && savedItem.m_customdata != null) {
-                            foreach (KeyValuePair<string, string> playerItemKVP in item.m_customData) {
-                                // Compat-owned slot memory is stamped and pruned outside the save cycle, so a
-                                // stale tracked value is expected, not evidence of tampering.
-                                if (CompatCustomData.IsIgnoredItemKey(playerItemKVP.Key)) { continue; }
-                                if (savedItem.m_customdata.TryGetValue(playerItemKVP.Key, out string expected) && expected != playerItemKVP.Value) {
-                                    ItemValidationSummary.CustomDataMatch = false;
-                                    validationReason += $"Custom data mismatch on key {playerItemKVP.Key}. Expected {expected} got {playerItemKVP.Value} ";
-                                    Logger.LogDebug($"Item {itemPrefab} custom data mismatch on key {playerItemKVP.Key}. Expected {expected} got {playerItemKVP.Value}");
-                                }
-                            }
-                        }
-
-                        if (ItemValidationSummary.IsValid()) {
-                            Logger.LogDebug($"Item {itemPrefab} passed validation checks against saved character data.");
-                            validationResults[item].SavedItemRef = savedItem;
-                            validationResults[item].Validated = true;
-                            break; // if we found a match skip remaining iterations of saved items
-                        }
+            List<PackedItem> noRoom = new List<PackedItem>();
+            using (CompatAdventureBackpacks.BypassMoveProtection()) {
+                foreach (PackedItem missing in pairing.UnpairedSaved) {
+                    Logger.LogInfo($"Adding missing item to {savableChar.Name}'s inventory: {missing.prefabName} x{missing.m_stack}");
+                    if (missing.TryAddToInventory(player, PackedItem.NoRoom.Keep) == PackedItem.AddResult.NoRoom) {
+                        noRoom.Add(missing);
                     }
-                }
-
-                validationResults[item].ValidationResult = ItemValidationSummary;
-                if (ItemValidationSummary.IsValid() == false) {
-                    validationResults[item].ValidationMessage = $"Item {itemPrefab} failed validation checks against saved character data. " +
-                        $"Stack Match: {ItemValidationSummary.NameAndStackMatch}, " +
-                        $"Quality Match: {ItemValidationSummary.QualityMatch}, " +
-                        $"Custom Data Match: {ItemValidationSummary.CustomDataMatch}, " +
-                        $"Durability Match: {ItemValidationSummary.DurabilityMatch} | " +
-                        $"{validationReason}";
                 }
             }
 
-            return validationResults;
+            foreach (PackedItem item in noRoom) {
+                int index = savableChar.PlayerItems.FindIndex(saved => ReferenceEquals(saved, item));
+                if (index >= 0) { savableChar.PlayerItems.RemoveAt(index); }
+                savableChar.AddConfiscatedItem(item, "Join restore: no room in the inventory to hand this back");
+                Logger.LogWarning($"No room in {savableChar.Name}'s inventory for {item.prefabName} x{item.m_stack}; it is kept on their confiscation list to be returned later.");
+            }
+        }
+
+        /// <summary>
+        /// Puts a changed item back to its saved values where it is. A copy takes its place in the inventory list,
+        /// so the item never goes through RemoveItem or AddItem: no mod can refuse it, tip a bag's contents onto
+        /// the ground or move it to another cell. A new instance is also what makes Adventure Backpacks read the
+        /// reverted contents, since it reads a bag once per item instance.
+        /// </summary>
+        private static void RepairInPlace(Player player, ItemDrop.ItemData live, JoinItemMatcher.Outcome outcome, string characterName) {
+            Inventory inv = player.GetInventory();
+            ItemDrop.ItemData repaired = live.Clone();
+            if (outcome.RevertCustomData) {
+                Dictionary<string, string> restored = PackedItem.CopyCustomData(outcome.Saved.m_customdata) ?? new Dictionary<string, string>();
+                // Ignored keys are slot bookkeeping and per-use state the live copy holds current.
+                foreach (string key in restored.Keys.Where(CompatCustomData.IsIgnoredItemKey).ToList()) {
+                    restored.Remove(key);
+                }
+                foreach (KeyValuePair<string, string> kvp in live.m_customData) {
+                    if (CompatCustomData.IsIgnoredItemKey(kvp.Key)) { restored[kvp.Key] = kvp.Value; }
+                }
+                repaired.m_customData = restored;
+            }
+            if (outcome.RevertDurability) {
+                repaired.m_durability = outcome.Saved.m_durability;
+            }
+            repaired.m_equipped = false;
+
+            bool wasEquipped = live.m_equipped;
+            if (wasEquipped) { player.UnequipItem(live, false); }
+            int index = inv.m_inventory.IndexOf(live);
+            if (index < 0) {
+                Logger.LogWarning($"{PackedItem.Describe(live)} left {characterName}'s inventory while it was being put back to the saved copy; nothing was changed.");
+                return;
+            }
+            inv.m_inventory[index] = repaired;
+            inv.Changed();
+            if (wasEquipped && !player.EquipItem(repaired, false)) {
+                Logger.LogWarning($"{PackedItem.Describe(repaired)} was put back to the saved copy but could not be equipped again.");
+            }
+            Logger.LogInfo($"Put {PackedItem.Describe(live)} x{live.m_stack} back to the saved copy for {characterName}: {outcome.Reason}.");
+        }
+
+        private static void ConfiscateItem(Player player, ItemDrop.ItemData item, string reason, DataObjects.Character character, bool recordConfiscation, string reasonPrefix) {
+            Inventory inv = player.GetInventory();
+            Logger.LogInfo($"Removing item {PackedItem.Describe(item)} x{item.m_stack} from {character.Name}: {reason}");
+            // Packed before it leaves, in case leaving changes it.
+            PackedItem record = PackedItem.From(item, clampDurability: false);
+            bool wasEquipped = item.m_equipped;
+            using (CompatAdventureBackpacks.BypassMoveProtection()) {
+                player.UnequipItem(item);
+                inv.RemoveItem(item);
+            }
+            // A mod can refuse the removal. Recording it anyway would let an admin return hand back a second copy.
+            if (inv.ContainsItem(item)) {
+                Logger.LogWarning($"{PackedItem.Describe(item)} could not be taken from {character.Name}: another mod refused to let it leave the inventory. It is left in place and not recorded as confiscated.");
+                if (wasEquipped) { player.EquipItem(item, false); }
+                return;
+            }
+            if (!recordConfiscation) { return; }
+            if (record == null) {
+                Logger.LogWarning($"Cannot record a confiscation of {PackedItem.Describe(item)} for {character.Name}: it has no ItemDrop prefab, so it could never be returned.");
+                return;
+            }
+            character.AddConfiscatedItem(record, $"{reasonPrefix}: {reason}");
         }
     }
 }

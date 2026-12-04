@@ -49,6 +49,9 @@ namespace ValheimEnforcer {
         public static ConfigEntry<bool> NewCharacterSetSkillsToZero;
         public static ConfigEntry<bool> newCharacterClearCustomData;
         public static ConfigEntry<bool> PassthroughCompatModCustomData;
+        public static ConfigEntry<string> PlayerCustomDataPassthroughPrefixes;
+        public static ConfigEntry<string> ItemCustomDataIgnoredPrefixes;
+        public static ConfigEntry<bool> RepairChangedItemsInPlace;
         // Comma-separated rather than List<string>: BepInEx's config system only supports primitives,
         // string and enums, so binding a List<string> throws at startup.
         public static ConfigEntry<string> NewCharacterStartingItems;
@@ -117,6 +120,7 @@ namespace ValheimEnforcer {
         public static ConfigEntry<int> ConfigPollIntervalSeconds;
         public static ConfigEntry<int> DeltaSynchronizationFrequencyInSeconds;
         public static ConfigEntry<int> FullSyncPullIntervalMinutes;
+        public static ConfigEntry<int> MaxDeltaUpdateKB;
         public static ConfigEntry<int> FullSyncMaxConcurrentPlayers;
         public static ConfigEntry<bool> EnforceRoutedRpcSender;
         public static ConfigEntry<int> StallWarningThresholdMs;
@@ -384,6 +388,12 @@ namespace ValheimEnforcer {
             // that snapshot current from the main thread, including on config reload and server sync.
             PassthroughCompatModCustomData.SettingChanged += (sender, args) => modules.compat.CompatCustomData.RefreshEnabled();
             modules.compat.CompatCustomData.RefreshEnabled();
+            PlayerCustomDataPassthroughPrefixes = BindServerConfig("Player Sync", "PlayerCustomDataPassthroughPrefixes", "", "Comma separated key prefixes in a character's custom data that are left to the mod that owns them instead of being tracked and enforced - the same treatment PassthroughCompatModCustomData gives the slot mods, for any other mod. A matched key is never stored in a server save, never sent in incremental updates, and never overwrites the live player's own value. Use it for keys a mod keeps current itself and that the server's older copy would only roll back: large state rewritten constantly (the server log names any key big enough to matter, see MaxDeltaUpdateKB) and layout or progress keys. Matching is by prefix and case sensitive. Empty by default. Note that newCharacterClearCustomData still clears these keys for a character joining for the first time.", advanced: true);
+            ItemCustomDataIgnoredPrefixes = BindServerConfig("Player Sync", "ItemCustomDataIgnoredPrefixes", "", "Comma separated key prefixes in an item's custom data that do not count when deciding whether a player's item matches the server's save - for per-use state a mod rewrites during play, such as a crossbow's loaded bolt or a shot counter, which would otherwise make the item look changed. The keys stay on the items. Only list keys that carry nothing worth protecting: whatever is listed here can be edited offline without the server noticing, so never list a bag's contents or an enchantment. Matching is by prefix and case sensitive. Empty by default.", advanced: true);
+            // Both are read from worker threads through volatile snapshots (see CompatCustomData).
+            PlayerCustomDataPassthroughPrefixes.SettingChanged += (sender, args) => modules.compat.CompatCustomData.RefreshPrefixes();
+            ItemCustomDataIgnoredPrefixes.SettingChanged += (sender, args) => modules.compat.CompatCustomData.RefreshPrefixes();
+            modules.compat.CompatCustomData.RefreshPrefixes();
             KnownTextPassthroughPrefixes = BindServerConfig("Player Sync", "KnownTextPassthroughPrefixes", modules.compat.CompatKnownTexts.DefaultPrefixes, "Comma separated key prefixes in a character's known texts that are left to the mod that owns them instead of being tracked and enforced. Valheim's known texts are the compendium - the runestone and lore entries a character has read - but nothing namespaces the keys, so some mods keep per-player progression there. EpicMMO is the shipped case: its level, experience and attribute points are one entry each, all prefixed EpicMMOSystem. Progression is only captured on full saves, never on deltas, so enforcing such a key against the server's copy would roll back everything earned since the last one. A matched key is never stored in a server save and never overwrites the live player's own value. Matching is by prefix and case sensitive. Leave this empty to track known texts in full, and note that it does not exempt anything from NewCharacterClearKnownTexts.", advanced: true);
             // Parsed into a volatile snapshot read from worker threads (see CompatKnownTexts); keep it
             // current from the main thread, including on config reload and server sync.
@@ -394,8 +404,9 @@ namespace ValheimEnforcer {
             ConfiscateUnidentifiableItems = BindServerConfig("Player Sync", "ConfiscateUnidentifiableItems", false, "Controls what happens to an inventory item whose ItemDrop prefab does not resolve on the client - usually a modded item, or an entry another mod created directly. These cannot be tracked, matched or handed back, so by default they are left alone and logged. Enable to confiscate them instead; note that a confiscated item with no prefab name can never be returned with the confiscation commands.", null, true);
             InitialCharacterSyncWaitSeconds = BindServerConfig("Player Sync", "InitialCharacterSyncWaitSeconds", 10, "How long a joining client waits for the server's answer about its stored character before giving up and treating the character as new. The answer normally arrives during the connection handshake, well before the world finishes loading, so this only matters if that is delayed. Set to 0 to never wait. Either way the character is treated as NEW when no answer arrives - the local save file on the joining machine is never used as the baseline for a server.", true, 0, 60);
             ValidateItemCustomData = BindServerConfig("Player Sync", "ValidateItemCustomData", true, "If enabled, custom data on items will be validated.");
-            ValidateItemDurability = BindServerConfig("Player Sync", "ValidateItemDurability", true, "If enabled, item durability will be validated");
-            ItemValidationDurabilityAllowedVariance = BindServerConfig("Player Sync", "ItemValidationDurabilityAllowedVariance", 10f, "Allowed variance for item durability validation.", true, 0, 100f);
+            ValidateItemDurability = BindServerConfig("Player Sync", "ValidateItemDurability", true, "If enabled, a returning player's item whose durability is higher than the server's save holds for it, by more than ItemValidationDurabilityAllowedVariance, counts as changed and is put back to the saved durability. Only checked while RepairChangedItemsInPlace is on; with it off durability is not checked at all, as in earlier versions. Lower durability is ordinary wear and always passes. Skipped after a crash or dropped connection, because a repair at a workbench only reaches the server with a full save.");
+            ItemValidationDurabilityAllowedVariance = BindServerConfig("Player Sync", "ItemValidationDurabilityAllowedVariance", 10f, "How far above the saved durability an item may be before ValidateItemDurability counts it as changed.", true, 0, 100f);
+            RepairChangedItemsInPlace = BindServerConfig("Player Sync", "RepairChangedItemsInPlace", true, "If enabled (the default), a returning player's item that matches the server's save in everything except its custom data, or a durability above the saved one, is put back to the saved values where it is - same slot, still equipped - instead of being confiscated and replaced with a fresh copy of the saved item. The player ends up with the item the server holds either way; this stops their gear being unequipped, moved, or, with a backpack mod, emptied onto the ground. Like any other hand-back it is skipped after a crash or dropped connection unless ItemReturnForDirtyReconnection is on. Turn it off to confiscate items with changed custom data as earlier versions did; durability is then not checked at all.", null, true);
             SavePlayerStatusEffectsOnLogout = BindServerConfig("Player Sync", "SavePlayerStatusEffectsOnLogout", true, "Whether or not to save active character effects on logout and reapply on login");
             ItemRemovalForDirtyReconnection = BindServerConfig("Player Sync", "ItemRemovalForDirtyReconnection", false, "Leniency for dirty reconnects (crash/timeout, where the server save may be up to one delta window stale). RemoveNontrackedItemsFromJoiningPlayers always runs otherwise; if this is enabled, untracked items are NOT confiscated when the player's last disconnect was dirty, so crash victims keep items gained in the unsaved window.");
             ItemReturnForDirtyReconnection = BindServerConfig("Player Sync", "ItemReturnForDirtyReconnection", false, "Leniency for dirty reconnects. AddMissingItemsFromPlayerServerSave always restores missing tracked items on a clean join, and RestoreSkillsFromPlayerServerSave raises lowered skills the same way; on a dirty reconnect both are skipped by default (to avoid duping items consumed, or handing back skill lost to a death, in the unsaved window) unless this is enabled.");
@@ -451,6 +462,7 @@ namespace ValheimEnforcer {
             ConfigPollIntervalSeconds = BindServerConfig("Advanced", "ConfigPollIntervalSeconds", 30, "How frequently (in seconds) the mod polls config files on disk for changes.", advanced: true, valmin: 1, valmax: 300);
             DeltaSynchronizationFrequencyInSeconds = BindServerConfig("Advanced", "CharacterDeltaTracker", 15, "Minimum time (in seconds) between incremental inventory/skill/custom-data updates. Updates are only produced when the player's inventory actually changes, so an idle player sends nothing; this is a rate limit rather than a polling interval.", advanced: true, valmin: 5, valmax: 300);
             FullSyncPullIntervalMinutes = BindServerConfig("Advanced", "FullSyncPullIntervalMinutes", 25, "How often (in minutes) the server asks connected players to upload a full character save. Full saves are a periodic reconciliation layered on top of the incremental delta updates (CharacterDeltaTracker); they are no longer tied to the world/profile autosave.", advanced: true, valmin: 1, valmax: 1440);
+            MaxDeltaUpdateKB = BindServerConfig("Advanced", "MaxDeltaUpdateKB", 1024, "Largest incremental character update (CharacterDeltaTracker), in kilobytes before compression, the server accepts. A larger one is not used: the server logs which character sent it and asks that player for a full save instead. Clients keep any single custom-data key bigger than half of this, and never bigger than 256, out of their incremental updates and send it with full saves only; the server log names such keys, so they can be added to PlayerCustomDataPassthroughPrefixes if their mod keeps them itself.", advanced: true, valmin: 256, valmax: 8192);
             HashComputeTimeoutSeconds = BindServerConfig("Advanced", "HashComputeTimeoutSeconds", 30, "Maximum time spent hashing local plugin DLLs at startup before giving up and reporting the remainder as unverifiable. Hashing runs on background threads and usually takes well under a second; this is a safety valve for a stalled disk, not a tuning knob.", advanced: true, valmin: 5, valmax: 300);
             ThunderstoreMaxArchiveMB = BindServerConfig("Advanced", "ThunderstoreMaxArchiveMB", 128, "Largest Thunderstore archive, in megabytes, the server will download when resolving mod hashes. Archives are held in memory while their DLLs are hashed, so this is also the peak transient allocation; packages are resolved one at a time so it is never multiplied. Larger archives are skipped and logged.", advanced: true, valmin: 1, valmax: 512);
             FullSyncMaxConcurrentPlayers = BindServerConfig("Advanced", "FullSyncMaxConcurrentPlayers", 5, "Maximum number of players the server asks to upload a full character save at the same time. Larger player counts are staggered into successive waves of this size to avoid a bandwidth spike. 10 is safe on a healthy server; lower it on constrained upload/VPS hosts.", advanced: true, valmin: 1, valmax: 50);
@@ -1029,7 +1041,6 @@ loadouts: {}
         internal const int MaxMapPayloadBytes = 4 * 1024 * 1024;
         // A map request is an empty package; nothing legitimate in one is large.
         internal const int MaxMapRequestBytes = 1024;
-        internal const int MaxDeltaPayloadBytes = 1 * 1024 * 1024;
         internal const int MaxCheatReportBytes = 64 * 1024;
         // Parsed before the password and the ban list are checked, so this is the one ceiling here that is
         // about a stranger rather than a player. A client's declaration runs to roughly 240 bytes a mod with
@@ -1052,6 +1063,32 @@ loadouts: {}
                 return false;
             }
             return true;
+        }
+
+        /// <summary>MaxDeltaUpdateKB in bytes. Synced, so the client reads the server's value; a client talking
+        /// to an older server gets the local default, which is the limit that server enforces.</summary>
+        internal static int MaxDeltaBytes => (MaxDeltaUpdateKB?.Value ?? 1024) * 1024;
+
+        /// <summary>
+        /// Custom-data values larger than this are kept out of deltas (CharacterDeltaTracker) and named in the
+        /// server log on full saves. Capped rather than scaled with the limit, so raising the limit to let a
+        /// rare large delta through does not put a mod's constantly rewritten state back on every one.
+        /// </summary>
+        internal static int LargeCustomDataBytes => Math.Min(MaxDeltaBytes / 2, 256 * 1024);
+
+        // The client has already moved its baseline by the time an oversize delta arrives, so dropping one
+        // loses whatever else it carried until the next full save. Asking for that full save now is the repair.
+        private static bool DeltaWithinLimit(ZPackage package, long sender) {
+            int size = package?.Size() ?? 0;
+            int limit = MaxDeltaBytes;
+            if (size <= limit) { return true; }
+            if (modules.character.PeerIdentity.TryResolve(sender, out string account, out string name)) {
+                Logger.LogWarning($"Dropping an oversize delta update from {name} ({account}): {size} bytes exceeds MaxDeltaUpdateKB ({limit / 1024} KB); asking for a full save instead.");
+                RequestFullSyncForDrift(sender, account, name);
+            } else {
+                Logger.LogWarning($"Dropping an oversize delta update from {sender}: {size} bytes exceeds MaxDeltaUpdateKB ({limit / 1024} KB), and the connection has no character yet.");
+            }
+            return false;
         }
 
         // What a VENFORCE_MAP payload means, on the same reasoning - and with the same tag-goes-last layout -
@@ -1323,14 +1360,15 @@ loadouts: {}
                     // stale copies saves written before pass-through handling still carry.
                     modules.compat.CompatCustomData.StripPassthroughKeys(chara.PlayerCustomData);
                     modules.compat.CompatKnownTexts.StripPassthroughKeys(chara.Progress?.KnownTexts);
+                    modules.character.CharacterStore.WarnLargeCustomData(chara, LargeCustomDataBytes);
                     // The client's confiscated list is a report of what it confiscated this session, never a
                     // replacement for ours - see Character.MergeConfiscatedItems.
                     DataObjects.Character existing = InternalDataStore.GetAccountCharacter(chara.HostID, chara.Name);
                     List<PackedItem> reported = chara.ConfiscatedItems;
                     chara.ConfiscatedItems = existing?.ConfiscatedItems ?? new List<PackedItem>();
-                    int appended = chara.MergeConfiscatedItems(reported);
-                    if (appended > 0) {
-                        Logger.LogInfo($"Recorded {appended} newly confiscated item(s) for {chara.Name}.");
+                    List<PackedItem> appended = chara.MergeConfiscatedItems(reported);
+                    if (appended.Count > 0) {
+                        Logger.LogWarning($"{chara.Name} ({chara.HostID}) had {appended.Count} item(s) confiscated: {DataObjects.Character.DescribeConfiscations(appended)}");
                     }
                     // Skill reductions and pending restores are server-owned the same way - see CharacterStore.
                     List<SkillReduction> reportedReductions = chara.SkillReductions;
@@ -2098,9 +2136,12 @@ loadouts: {}
             if (!FromServer(sender)) { Logger.LogWarning($"Ignoring a confiscated-item return not from the server (sender {sender})."); yield break; }
             List<DataObjects.PackedItem> items = DataObjects.yamldeserializer.Deserialize<List<DataObjects.PackedItem>>(package.ReadString());
             Logger.LogInfo($"Received {items.Count} confiscated item(s) returned from server.");
-            foreach (DataObjects.PackedItem item in items) {
-                Logger.LogInfo($"Adding returned confiscated item: {item.prefabName} x{item.m_stack}");
-                item.AddToInventory(Player.m_localPlayer, false);
+            if (Player.m_localPlayer == null) { Logger.LogWarning("Returned items arrived with no local player to give them to."); yield break; }
+            using (modules.compat.CompatAdventureBackpacks.BypassMoveProtection()) {
+                foreach (DataObjects.PackedItem item in items) {
+                    Logger.LogInfo($"Adding returned confiscated item: {item.prefabName} x{item.m_stack}");
+                    item.TryAddToInventory(Player.m_localPlayer, DataObjects.PackedItem.NoRoom.DropAtPlayer);
+                }
             }
             yield break;
         }
@@ -2110,7 +2151,7 @@ loadouts: {}
         /// client talking to a server that has BinaryDeltaUpdates switched off - both still send this one.
         /// </summary>
         internal static IEnumerator OnServerRecieveDeltaItemUpdate(long sender, ZPackage package) {
-            if (!WithinLimit(package, MaxDeltaPayloadBytes, sender, "delta update")) { yield break; }
+            if (!DeltaWithinLimit(package, sender)) { yield break; }
             string yaml = package.ReadString(); // must run on the main thread (consumes the ZPackage); cheap
 
             // Timed, because this is the most frequent piece of main-thread work the mod does on a server: one
@@ -2143,7 +2184,7 @@ loadouts: {}
         /// here; the fields are read in the order <see cref="DeltaWire.Write"/> wrote them.
         /// </summary>
         internal static IEnumerator OnServerReceiveBinaryDelta(long sender, ZPackage package) {
-            if (!WithinLimit(package, MaxDeltaPayloadBytes, sender, "delta update")) { yield break; }
+            if (!DeltaWithinLimit(package, sender)) { yield break; }
 
             StallWatch timer = StallWatch.Start("Delta update (server receive)");
             try {
@@ -2286,7 +2327,7 @@ loadouts: {}
         // which can re-detect the same drift. Without a cooldown a single divergence would pull a full save on
         // every flush for as long as it lasted. Not exposed as config, matching FullSyncScheduler.WaveStaggerSeconds.
         private const double DriftResyncCooldownSeconds = 60d;
-        private static readonly ConcurrentDictionary<string, DateTime> lastDriftResync = new ConcurrentDictionary<string, DateTime>();
+        private static readonly ConcurrentDictionary<string, DateTime> lastDriftResync = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>Main thread. Drops cooldown entries old enough that they can no longer suppress anything,
         /// so the table tracks characters recently asked for a resync rather than every character ever asked.
@@ -2306,7 +2347,9 @@ loadouts: {}
         /// they queue the request for the main thread instead (see CharacterStore.TryDequeueDriftResync).
         /// </summary>
         internal static void RequestFullSyncForDrift(long sender, string hostId, string name) {
-            string key = modules.character.CharacterStore.KeyFor(hostId, name);
+            // Canonical, because the oversize-delta path names the account as the connection spells it and the
+            // drift path as the payload does, and both must share one cooldown.
+            string key = modules.character.CharacterStore.CanonicalKey(hostId, name) ?? modules.character.CharacterStore.KeyFor(hostId, name);
             DateTime now = DateTime.UtcNow;
             if (lastDriftResync.TryGetValue(key, out DateTime last)
                 && (now - last).TotalSeconds < DriftResyncCooldownSeconds) {

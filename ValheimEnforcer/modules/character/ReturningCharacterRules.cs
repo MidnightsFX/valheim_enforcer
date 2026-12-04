@@ -121,7 +121,7 @@ namespace ValheimEnforcer.modules.character {
                 // without disturbing the real stored list. Strict value equality (PackedItem.Equals - name,
                 // stack, quality, variant, world level, crafter, custom data) on purpose, NOT the fuzzy fallback
                 // in Character.RemoveFromPlayerItems: that fallback ignores quality, which would let an item
-                // upgraded elsewhere pass here even though the client's own join check (ValidateItems) confiscates
+                // upgraded elsewhere pass here even though the client's own join check (JoinItemMatcher) confiscates
                 // it. Durability is excluded from equality by design (it drains continuously and would false-
                 // positive on legitimate wear), matching how the item is tracked everywhere else.
                 List<PackedItem> baseline = stored.PlayerItems != null

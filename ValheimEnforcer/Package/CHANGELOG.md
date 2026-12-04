@@ -1,3 +1,13 @@
+**0.39.0**
+---
+```
+- Reduces Item swapping due to confiscating by durability
+- Items returned at join go into the slot they were saved in
+- Large data kept by other mods no longer makes a player's updates too big for the server, and an update that is still too big now asks for a full save instead of being lost.
+- Server admins can list other mods' player and item data that the server should leave to those mods.
+- The server log now names each item taken from a player at join and why.
+```
+
 **0.38.1**
 ---
 ```

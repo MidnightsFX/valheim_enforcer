@@ -22,20 +22,22 @@ Three things keep it current:
 
 | | What it is |
 | --- | --- |
-| **Deltas** | The client sends an incremental update when its inventory, skills or custom data actually change, rate-limited by `CharacterDeltaTracker`. An idle player sends nothing |
+| **Deltas** | The client sends an incremental update when its inventory, skills or custom data actually change, rate-limited by `CharacterDeltaTracker`. An idle player sends nothing. A single custom-data value too large for one (see `MaxDeltaUpdateKB`) rides full saves only |
 | **Full saves** | The server asks each connected player for a complete character save every `FullSyncPullIntervalMinutes`. The requests are spread one player at a time across the whole interval (`FullSyncSpreadAcrossInterval`, on), so a large server is never parsing and rewriting everybody's save in the same minute |
 | **Join reconciliation** | On arrival the stored copy and the arriving character are compared, and the join rules below decide the result |
 
 **The server re-runs the rules itself.** The client applies them too, but the client is what you are defending against, so `ServerSideJoinEnforcement` (on) re-applies item confiscation, skill clamping, custom-data reset, Forsaken Power and food resets to the first full save a returning player uploads each session. A brand new character's first save is held to the new-character rules the same way. Turning off one of the underlying rules turns off its server-side copy too.
 
-**A dirty reconnect is treated gently.** After a crash or a timeout the server's copy can be up to one delta window stale, so item confiscation still runs but item and skill *restoration* is skipped — otherwise a player would be handed back items they had since consumed, or skill levels they had since lost to a death. `ItemRemovalForDirtyReconnection` and `ItemReturnForDirtyReconnection` change either half.
+**A dirty reconnect is treated gently.** After a crash or a timeout the server's copy can be up to one delta window stale, so item confiscation still runs but item and skill *restoration* is skipped — otherwise a player would be handed back items they had since consumed, or skill levels they had since lost to a death. Putting a changed item back to its saved copy is a hand-back too, so it is skipped with them, and items are matched the way earlier versions did. Durability is not checked either, because a workbench repair only reaches the server with a full save. `ItemRemovalForDirtyReconnection` and `ItemReturnForDirtyReconnection` change either half.
 
 ## The join rules
 
 **A returning character** is reconciled against the stored copy:
 
-- Items the server has no record of are confiscated, and kept so an admin can hand them back ([Restoring confiscated items](#restoring-confiscated-items))
-- Items the server holds that the character is missing are given back
+- Each item is paired with one saved item, one for one, so two copies of an item made offline cannot both pass against the one the server knows about
+- An item that matches its saved copy in everything except its custom data, or a durability above the saved one, is put back to the saved values where it is — same slot, still equipped (`RepairChangedItemsInPlace`)
+- Items the server has no record of are confiscated, and kept so an admin can hand them back ([Restoring confiscated items](#restoring-confiscated-items)). The client log says at Info level which item failed and why — the custom-data key and both values, the quality, the crafter — and the server log lists every newly confiscated item and its reason when the player's next full save arrives
+- Items the server holds that the character is missing are given back, into the slot they were saved in when it is free. An item with no room anywhere goes on the confiscation list instead of the ground
 - A skill above the level the server holds is put back down to it; a skill *below* it is raised back up, which is what brings a character back after its local save was deleted and recreated under the same name
 - Every skill this mod lowers is written into the save with the level it came from, so it can be undone ([Restoring skills](#restoring-skills))
 - Optionally: the Forsaken Power and the eaten food they left with are put back, so neither can be changed in a solo world
@@ -74,8 +76,10 @@ All of these are server-side and synced to admins, so an admin can change them i
 | `RemoveNontrackedItemsFromJoiningPlayers` | `true` | Confiscates items the server has no record of from a joining character |
 | `AddMissingItemsFromPlayerServerSave` | `true` | Gives back items the server holds that the character arrived without |
 | `ValidateItemCustomData` | `true` | Validates the custom data mods attach to items |
-| `ValidateItemDurability` | `true` | Validates item durability |
-| `ItemValidationDurabilityAllowedVariance` | `10` | How far durability may differ before it counts as a mismatch |
+| `ValidateItemDurability` | `true` | An item whose durability is above the saved value counts as changed and is put back to it. Lower durability is ordinary wear and always passes. Only checked while `RepairChangedItemsInPlace` is on, and not after a dirty disconnect |
+| `ItemValidationDurabilityAllowedVariance` | `10` | How far above the saved durability an item may be before it counts as changed |
+| `RepairChangedItemsInPlace` | `true` | *(Advanced)* An item that differs from its saved copy only in custom data or a raised durability is put back to the saved values in its slot, still equipped, instead of being confiscated and replaced by a fresh copy. With a backpack mod this also stops a bag's contents ending up on the ground. Off, items with changed custom data are confiscated as in earlier versions, and durability is not checked |
+| `ItemCustomDataIgnoredPrefixes` | *(empty)* | *(Advanced)* Comma separated item custom-data key prefixes that do not count when matching an item to its saved copy — per-use state a mod rewrites during play, such as a crossbow's loaded bolt. The keys stay on the item. Anything listed can be edited offline unnoticed, so never list a bag's contents or an enchantment |
 | `ConfiscateUnidentifiableItems` | `false` | *(Advanced)* An item whose prefab does not resolve — usually a modded item — is left alone and logged by default. Enable to confiscate it instead. A confiscated item with no prefab name can never be returned |
 
 ### Skills
@@ -93,6 +97,7 @@ All of these are server-side and synced to admins, so an admin can change them i
 | `PreventExternalCustomDataChanges` | `true` | Tracks per-player custom data. Note that custom data can be large and affects how other mods behave |
 | `newCharacterClearCustomData` | `true` | A character joining for the first time has its custom data cleared |
 | `PassthroughCompatModCustomData` | `true` | *(Advanced)* Leaves inventory-describing custom data owned by slot mods (ExtraSlots and its CustomSlots addon, EquipmentAndQuickSlots including its 2.x legacy keys, InventorySlots) to those mods. Those mods keep a serialized backup of every slot item and restore it whenever a character loads with empty slots; tracking it and re-applying a stale copy duplicated slot gear on every death. Disable only to restore the old behaviour |
+| `PlayerCustomDataPassthroughPrefixes` | *(empty)* | *(Advanced)* Comma separated player custom-data key prefixes left to the mod that owns them, the same way, for any mod: never stored on the server, never sent in updates, never overwriting the player's own value. For keys a mod keeps current itself — large state it rewrites constantly (the server log names any key too large for incremental updates) and layout or progress keys. `newCharacterClearCustomData` still clears them for a first-time joiner |
 
 ### Forsaken Power, food, map, recipes and known texts
 
@@ -154,6 +159,7 @@ While it is on:
 | `InternalStorageMode` | Advanced | `false` | Store character data inside the world file instead of in `Characters/`, making the world portable without carrying the config with it. Maps are not stored in this mode — see [Server-Synced Progression](#server-synced-progression) |
 | `CharacterDeltaTracker` | Advanced | `15` | Minimum seconds between incremental updates. A rate limit, not a polling interval: an idle player sends nothing |
 | `FullSyncPullIntervalMinutes` | Advanced | `25` | How often the server asks connected players for a full character save |
+| `MaxDeltaUpdateKB` | Advanced | `1024` | The largest incremental update the server accepts, measured before compression. A client that would exceed it sends a full save instead, and the server answers one that arrives anyway by asking for a full save and naming the character. A single custom-data value over half of this (never over 256 KB) is kept out of incremental updates and reaches the server with full saves only; the server log names such keys once, so they can go into `PlayerCustomDataPassthroughPrefixes` if their mod keeps them itself |
 | `FullSyncSpreadAcrossInterval` | Advanced | `true` | Ask one player at a time, evenly spread across `FullSyncPullIntervalMinutes`, instead of everybody at the end of it. Each player is still asked exactly as often; what goes away is the burst of work once per interval. Turn it off to go back to waves |
 | `FullSyncMaxConcurrentPlayers` | Advanced | `5` | Only used with `FullSyncSpreadAcrossInterval` off: how many players are asked at once, with larger counts staggered into successive waves. Lower it on a constrained upload or VPS host |
 | `CharacterWriteIntervalSeconds` | Advanced | `0` | When above `0`, a character changed by an incremental update is written to disk at most this often rather than after every update. Full saves, deaths, a player joining or leaving, admin commands and a shutdown still write at once, so only the routine updates in between are delayed. The cost: a server that dies without shutting down loses up to this many seconds of them. Worth setting on a busy server — `30` to `60` — where rewriting a whole character for every player every few seconds is the mod's largest source of memory churn. Not used with `InternalStorageMode` |
@@ -314,7 +320,7 @@ There are two ways to do so.
 1. In-Game commands
 	- Run `enforcer-player-list` to get the player's account ID and character name	
 	- Run `enforcer-items-list AcountID999999 CharacterName` to see what they lost
-	- Run `enforcer-items-return AcountID999999 CharacterName prefabName` (just want it all back? use 'all' as the prefab). If they are online the items go straight into their hands; if they are not, they go into their save and are handed over on their next join. Either way the command tells you which of those happened.
+	- Run `enforcer-items-return AcountID999999 CharacterName prefabName` (just want it all back? use 'all' as the prefab). If they are online the items go straight into their hands, and anything they have no room for is dropped at their feet; if they are not, the items go into their save and are handed over on their next join, where anything with no room goes back on the confiscation list. Either way the command tells you which of those happened.
 1. Manual config file edits.
 	- Ensure the player is offline (server can be running) 
 	- If you are unsure about the player's account ID, run `enforcer-player-list` in-game to get the player's account ID and character name

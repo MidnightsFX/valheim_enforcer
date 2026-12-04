@@ -24,8 +24,8 @@ namespace ValheimEnforcer.modules.compat {
     /// owning mod through the vanilla profile) always wins.
     ///
     /// Everything here must be safe off the main thread: the CharacterStore worker runs these checks through
-    /// full-save ingestion, PackedItem equality and ReturningCharacterRules. That is why the config flag is
-    /// mirrored into a volatile bool refreshed from the main thread instead of the ConfigEntry being read
+    /// full-save ingestion, PackedItem equality and ReturningCharacterRules. That is why the config values are
+    /// mirrored into volatile snapshots refreshed from the main thread instead of the ConfigEntries being read
     /// directly.
     /// </summary>
     internal static class CompatCustomData {
@@ -91,8 +91,14 @@ namespace ValheimEnforcer.modules.compat {
 
         // Snapshot of PassthroughCompatModCustomData, written only from the main thread (RefreshEnabled) and
         // read from worker threads. Defaults true so anything that runs before config binding behaves like
-        // the shipped default.
+        // the shipped default. It gates the fixed lists above only; the admin's prefix lists below apply
+        // whenever they are filled in.
         private static volatile bool enabled = true;
+
+        // PlayerCustomDataPassthroughPrefixes and ItemCustomDataIgnoredPrefixes: the same two rules as the
+        // fixed lists, for mods this build does not know about. Both ship empty.
+        private static readonly PrefixList playerPrefixes = new PrefixList("");
+        private static readonly PrefixList itemPrefixes = new PrefixList("");
 
         /// <summary>Main thread only. Re-reads the config flag; wired to its SettingChanged so a config
         /// reload or a server sync takes effect immediately.</summary>
@@ -100,23 +106,34 @@ namespace ValheimEnforcer.modules.compat {
             enabled = ValConfig.PassthroughCompatModCustomData == null || ValConfig.PassthroughCompatModCustomData.Value;
         }
 
+        /// <summary>Main thread only, like <see cref="RefreshEnabled"/>.</summary>
+        internal static void RefreshPrefixes() {
+            playerPrefixes.Refresh(ValConfig.PlayerCustomDataPassthroughPrefixes?.Value);
+            itemPrefixes.Refresh(ValConfig.ItemCustomDataIgnoredPrefixes?.Value);
+        }
+
         /// <summary>Whether item identity comparisons should disregard this item custom-data key.</summary>
         internal static bool IsIgnoredItemKey(string key) {
-            return enabled && key != null && IgnoredItemKeys.Contains(key);
+            if (key == null) { return false; }
+            return (enabled && IgnoredItemKeys.Contains(key)) || itemPrefixes.Matches(key);
         }
 
         /// <summary>Whether the delta stream should not carry this player custom-data key.</summary>
         internal static bool IsPassthroughPlayerKey(string key) {
-            return enabled && key != null && PassthroughPlayerKeys.Contains(key);
+            if (key == null) { return false; }
+            return (enabled && PassthroughPlayerKeys.Contains(key)) || playerPrefixes.Matches(key);
         }
 
         /// <summary>Removes pass-through keys from a tracked or stored custom-data dictionary, in place.
-        /// Null-safe, and a no-op when the escape hatch is off.</summary>
+        /// Null-safe.</summary>
         internal static void StripPassthroughKeys(IDictionary<string, string> customData) {
-            if (!enabled || customData == null || customData.Count == 0) { return; }
-            foreach (string key in PassthroughPlayerKeys) {
-                customData.Remove(key);
+            if (customData == null || customData.Count == 0) { return; }
+            if (enabled) {
+                foreach (string key in PassthroughPlayerKeys) {
+                    customData.Remove(key);
+                }
             }
+            playerPrefixes.StripMatching(customData);
         }
 
         /// <summary>
@@ -138,11 +155,19 @@ namespace ValheimEnforcer.modules.compat {
         /// </summary>
         internal static Dictionary<string, string> ApplyToPlayer(Dictionary<string, string> tracked, Dictionary<string, string> live) {
             Dictionary<string, string> result = PackedItem.SnapshotCustomData(tracked);
-            if (!enabled) { return result; }
-            foreach (string key in PassthroughPlayerKeys) {
-                result.Remove(key);
-                if (live != null && live.TryGetValue(key, out string liveValue)) {
-                    result[key] = liveValue;
+            if (enabled) {
+                foreach (string key in PassthroughPlayerKeys) {
+                    result.Remove(key);
+                    if (live != null && live.TryGetValue(key, out string liveValue)) {
+                        result[key] = liveValue;
+                    }
+                }
+            }
+            if (playerPrefixes.IsEmpty) { return result; }
+            playerPrefixes.StripMatching(result);
+            if (live != null) {
+                foreach (KeyValuePair<string, string> kvp in live) {
+                    if (playerPrefixes.Matches(kvp.Key)) { result[kvp.Key] = kvp.Value; }
                 }
             }
             return result;

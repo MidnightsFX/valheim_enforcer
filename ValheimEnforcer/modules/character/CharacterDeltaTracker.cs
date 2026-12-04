@@ -132,6 +132,85 @@ namespace ValheimEnforcer.modules.character {
 
             return itemDeltas;
         }
+
+        internal sealed class CustomDataDiff {
+            internal readonly Dictionary<string, string> Modified = new Dictionary<string, string>();
+            internal readonly List<string> Removed = new List<string>();
+            internal readonly List<KeyValuePair<string, int>> HeldBack = new List<KeyValuePair<string, int>>();
+
+            internal bool HasChanges => Modified.Count > 0 || Removed.Count > 0;
+        }
+
+        /// <summary>
+        /// The player custom-data part of a delta. A new or changed value over <paramref name="heldBackBytes"/>
+        /// is held back rather than sent: a mod that keeps megabytes of state in one key and rewrites it
+        /// constantly (Path of Valheiman's crafting work state) would otherwise put the whole value on every
+        /// delta and push it over the server's limit. Held-back values reach the server with full saves.
+        /// Removals are always sent.
+        /// </summary>
+        internal static CustomDataDiff DiffCustomData(Dictionary<string, string> current, Dictionary<string, string> tracked, int heldBackBytes) {
+            CustomDataDiff diff = new CustomDataDiff();
+            current = current ?? new Dictionary<string, string>();
+            tracked = tracked ?? new Dictionary<string, string>();
+            foreach (KeyValuePair<string, string> kvp in current) {
+                // Pass-through keys live only on the player; the tracked baseline never holds them, so without
+                // this skip they would stream as a "new key" on every flush.
+                if (CompatCustomData.IsPassthroughPlayerKey(kvp.Key)) { continue; }
+                if (tracked.TryGetValue(kvp.Key, out string trackedValue) && trackedValue == kvp.Value) { continue; }
+                int bytes = Utf8BytesOver(kvp.Value, heldBackBytes);
+                if (bytes > 0) {
+                    diff.HeldBack.Add(new KeyValuePair<string, int>(kvp.Key, bytes));
+                    continue;
+                }
+                diff.Modified.Add(kvp.Key, kvp.Value);
+            }
+            foreach (KeyValuePair<string, string> kvp in tracked) {
+                if (CompatCustomData.IsPassthroughPlayerKey(kvp.Key)) { continue; }
+                if (!current.ContainsKey(kvp.Key)) {
+                    diff.Removed.Add(kvp.Key);
+                }
+            }
+            return diff;
+        }
+
+        /// <summary>The value's UTF-8 size when it is over the limit, else 0. Counts only when the length alone
+        /// cannot decide.</summary>
+        internal static int Utf8BytesOver(string value, int limitBytes) {
+            if (value == null || value.Length * 3 <= limitBytes) { return 0; }
+            int bytes = System.Text.Encoding.UTF8.GetByteCount(value);
+            return bytes > limitBytes ? bytes : 0;
+        }
+
+        private static readonly HashSet<string> warnedHeldBack = new HashSet<string>();
+
+        internal static void WarnHeldBack(List<KeyValuePair<string, int>> heldBack) {
+            foreach (KeyValuePair<string, int> key in heldBack) {
+                if (!warnedHeldBack.Add(key.Key)) { continue; }
+                Logger.LogWarning($"Player custom data key '{key.Key}' is {key.Value / 1024} KB, too large for incremental updates; it reaches the server with full saves only.");
+            }
+        }
+
+        // A full save in place of a delta too large for the server, at most this often. Not config, matching the
+        // server's drift resync cooldown.
+        private const float OversizeFullSaveCooldownSeconds = 60f;
+        private static float lastOversizeFullSave = float.NegativeInfinity;
+
+        /// <summary>
+        /// A delta over the server's limit would be dropped there, and with the baseline already moved its
+        /// changes would be lost until the next full save. Send that full save instead - it moves the baseline
+        /// itself - or, inside the cooldown or before the join is validated, leave the change pending.
+        /// </summary>
+        internal static void FallBackToFullSave(int packageBytes) {
+            float now = Time.unscaledTime;
+            if (!CharacterManager.JoinValidationComplete || now < lastOversizeFullSave + OversizeFullSaveCooldownSeconds) {
+                MarkBaselineDirty();
+                LastDeltaSyncTime = Mathf.Max(LastDeltaSyncTime, lastOversizeFullSave + OversizeFullSaveCooldownSeconds);
+                return;
+            }
+            lastOversizeFullSave = now;
+            Logger.LogWarning($"A character update of {packageBytes / 1024} KB is over the server's limit of {ValConfig.MaxDeltaBytes / 1024} KB; sending a full save instead.");
+            CharacterManager.SavePlayerCharacter(Player.m_localPlayer);
+        }
     }
 }
 
@@ -170,36 +249,10 @@ internal class DeltaChangeTracker : MonoBehaviour {
         List<PackedItem> currentPlayerItems = CharacterDeltaTracker.PackCurrentInventory();
         List<ItemDelta> itemDeltas = CharacterDeltaTracker.BuildCharacterItemDeltas(currentPlayerItems);
 
-        // This comparison only started producing results once the two dictionaries stopped being the same
-        // object (they used to be aliased, so it diffed a dictionary against itself and never saw a change).
-        // Both are defaulted here because they are now actually walked.
         Dictionary<string, string> currentCustomData = Player.m_localPlayer.m_customData ?? new Dictionary<string, string>();
-        Dictionary<string, string> trackedCustomData = CharacterManager.PlayerCharacter.PlayerCustomData ?? new Dictionary<string, string>();
-        Dictionary<string, string> customDataModifications = new Dictionary<string, string>();
-        List<string> customDataRemovedKeys = new List<string>();
-
-        foreach (KeyValuePair<string, string> kvp in currentCustomData) {
-            // Pass-through compat keys live only on the player; the tracked baseline never holds them, so
-            // without this skip the (large) ExtraSlots backup would stream as a "new key" on every flush.
-            if (CompatCustomData.IsPassthroughPlayerKey(kvp.Key)) { continue; }
-            // has the key already
-            if (trackedCustomData.ContainsKey(kvp.Key)) {
-                // Data update
-                if (trackedCustomData[kvp.Key] != kvp.Value) {
-                    customDataModifications.Add(kvp.Key, kvp.Value);
-                }
-            } else {
-                // new key, add to modifications
-                customDataModifications.Add(kvp.Key, kvp.Value);
-                continue;
-            }
-        }
-        foreach(KeyValuePair<string, string> kvp in trackedCustomData) {
-            if (CompatCustomData.IsPassthroughPlayerKey(kvp.Key)) { continue; }
-            if (!currentCustomData.ContainsKey(kvp.Key)) {
-                customDataRemovedKeys.Add(kvp.Key);
-            }
-        }
+        CharacterDeltaTracker.CustomDataDiff customData = CharacterDeltaTracker.DiffCustomData(
+            currentCustomData, CharacterManager.PlayerCharacter.PlayerCustomData, ValConfig.LargeCustomDataBytes);
+        CharacterDeltaTracker.WarnHeldBack(customData.HeldBack);
 
         // Selecting a power at a boss stone never touches the inventory; ForsakenPower's SetGuardianPower postfix is
         // what marks the tracker dirty for it. Null when the power is not being tracked.
@@ -213,31 +266,68 @@ internal class DeltaChangeTracker : MonoBehaviour {
 
         // No delta changes need to be sent
         // Skills (and food burn time) are a lower priority update and will get updated when the next item, or custom data change happens
-        if (itemDeltas.Count == 0 && customDataModifications.Count == 0 && customDataRemovedKeys.Count == 0 && !guardianPowerChanged && !foodsChanged) { return; }
+        if (itemDeltas.Count == 0 && !customData.HasChanges && !guardianPowerChanged && !foodsChanged) { return; }
         Logger.LogDebug("Changes found, syncing deltas.");
 
-        // Refresh the in-memory baseline first, and unconditionally. This used to sit behind a server-peer check,
-        // which meant a singleplayer or listen-host session never refreshed it at all: the baseline stayed frozen
-        // at whatever the player had when they logged in, which is what made the post-death item restore hand
-        // back a full duplicate of a pre-death inventory that was already sitting in the tombstone.
-        CharacterManager.PlayerCharacter.PlayerItems = currentPlayerItems;
-        // Copy, never alias. currentCustomData IS Player.m_localPlayer.m_customData; storing the reference
-        // would make the baseline and the live dictionary the same object, and the comparison above would
-        // then be comparing a dictionary with itself - which is why custom data changes were never detected.
-        CharacterManager.PlayerCharacter.PlayerCustomData = CompatCustomData.SnapshotForTracking(currentCustomData);
         // Built once and used for both the baseline and the payload below. The payload is serialized and
         // dropped inside this method, so the two sharing one dictionary cannot outlive the flush.
         var skillLevels = Player.m_localPlayer.GetSkills().GetSkillList().ToDictionary(s => s.m_info.m_skill, s => s.m_level);
-        CharacterManager.PlayerCharacter.SkillLevels = skillLevels;
-        CharacterManager.PlayerCharacter.GuardianPower = currentGuardianPower;
-        CharacterManager.PlayerCharacter.Foods = currentFoods;
-
         Dictionary<string, PackedStatusEffect> currentActiveEffects = new Dictionary<string, PackedStatusEffect>();
         foreach (StatusEffect se in Player.m_localPlayer.GetSEMan().GetStatusEffects()) {
             currentActiveEffects.Add(se.name, new PackedStatusEffect(se));
         }
 
+        // Built before the baseline moves: a package the server would drop must leave the baseline where it
+        // is, so the change is not lost.
         ZNetPeer serverPeer = ZNet.instance.GetServerPeer();
+        ZPackage package = null;
+        bool binary = DeltaWire.ServerAcceptsBinary;
+        if (serverPeer != null) {
+            DeltaSummaryUpdate payload = new DeltaSummaryUpdate {
+                Name = CharacterManager.PlayerCharacter.Name,
+                HostID = CharacterManager.PlayerCharacter.HostID,
+                // The id this character stamps on everything it crafts. Sent so the server can tell a crafter it
+                // has seen from one somebody made up; see worldintegrity/KnownPlayerIds.
+                PlayerID = Player.m_localPlayer != null ? Player.m_localPlayer.GetPlayerID() : 0L,
+                // A routine delta is emitted mid-session, so the server save is only current as of this update:
+                // if the player disappears without a clean logout it is a dirty (stale) disconnect. A clean logout
+                // sends a full save with LastDisconnect = Clean, which is the last write and wins.
+                DisconnectionState = DisconnectionState.DirtyDisconnect,
+                ItemModifications = itemDeltas,
+                SkillLevels = skillLevels,
+                PlayerCustomDataModifications = customData.Modified,
+                RemovedCustomDataKeys = customData.Removed,
+                ActiveCharacterEffects = currentActiveEffects,
+                GuardianPower = currentGuardianPower,
+                Foods = currentFoods,
+            };
+            if (binary) {
+                // The server said at connect that it reads the compact form. Same content, written straight into
+                // the package instead of through the YAML serializer - which cost this flush, in the middle of
+                // whatever the player was doing, around 290 KB of garbage to produce two kilobytes.
+                package = DeltaWire.Write(payload);
+            } else {
+                // A server from before the binary form existed, or one with BinaryDeltaUpdates off.
+                package = new ZPackage();
+                package.Write(DataObjects.yamlserializer.Serialize(payload));
+            }
+            if (package.Size() > ValConfig.MaxDeltaBytes) {
+                CharacterDeltaTracker.FallBackToFullSave(package.Size());
+                return;
+            }
+        }
+
+        // Refreshed unconditionally, singleplayer included: when this sat behind a server-peer check the
+        // baseline stayed frozen at login there, and the post-death item restore handed back a full duplicate
+        // of a pre-death inventory that was already sitting in the tombstone.
+        CharacterManager.PlayerCharacter.PlayerItems = currentPlayerItems;
+        // Copy, never alias: currentCustomData IS the live dictionary, and a baseline that is the same object
+        // diffs against itself and never sees a change.
+        CharacterManager.PlayerCharacter.PlayerCustomData = CompatCustomData.SnapshotForTracking(currentCustomData);
+        CharacterManager.PlayerCharacter.SkillLevels = skillLevels;
+        CharacterManager.PlayerCharacter.GuardianPower = currentGuardianPower;
+        CharacterManager.PlayerCharacter.Foods = currentFoods;
+
         if (serverPeer == null) {
             // Singleplayer / listen host: there is no server peer because we ARE the server, so the local write
             // is the authoritative save. The rate limit above bounds how often this touches disk.
@@ -248,38 +338,13 @@ internal class DeltaChangeTracker : MonoBehaviour {
             return;
         }
 
-        DeltaSummaryUpdate payload = new DeltaSummaryUpdate {
-            Name = CharacterManager.PlayerCharacter.Name,
-            HostID = CharacterManager.PlayerCharacter.HostID,
-            // The id this character stamps on everything it crafts. Sent so the server can tell a crafter it
-            // has seen from one somebody made up; see worldintegrity/KnownPlayerIds.
-            PlayerID = Player.m_localPlayer != null ? Player.m_localPlayer.GetPlayerID() : 0L,
-            // A routine delta is emitted mid-session, so the server save is only current as of this update:
-            // if the player disappears without a clean logout it is a dirty (stale) disconnect. A clean logout
-            // sends a full save with LastDisconnect = Clean, which is the last write and wins.
-            DisconnectionState = DisconnectionState.DirtyDisconnect,
-            ItemModifications = itemDeltas,
-            SkillLevels = skillLevels,
-            PlayerCustomDataModifications = customDataModifications,
-            RemovedCustomDataKeys = customDataRemovedKeys,
-            ActiveCharacterEffects = currentActiveEffects,
-            GuardianPower = currentGuardianPower,
-            Foods = currentFoods,
-        };
-
-        if (DeltaWire.ServerAcceptsBinary) {
-            // The server said at connect that it reads the compact form. Same content, written straight into
-            // the package instead of through the YAML serializer - which cost this flush, in the middle of
-            // whatever the player was doing, around 290 KB of garbage to produce two kilobytes.
-            ValConfig.ItemDeltaBinaryRPC.SendPackage(serverPeer.m_uid, DeltaWire.Write(payload));
+        if (binary) {
+            ValConfig.ItemDeltaBinaryRPC.SendPackage(serverPeer.m_uid, package);
         } else {
-            // A server from before the binary form existed, or one with BinaryDeltaUpdates off.
-            ZPackage package = new ZPackage();
-            package.Write(DataObjects.yamlserializer.Serialize(payload));
             ValConfig.ItemDeltaUpdateRPC.SendPackage(serverPeer.m_uid, package);
         }
 
-        Logger.LogDebug($"Delta flush: {itemDeltas.Count} items, {customDataModifications.Count} ({customDataRemovedKeys.Count} removed) custom data changes. Skill levels updated.");
+        Logger.LogDebug($"Delta flush: {itemDeltas.Count} items, {customData.Modified.Count} ({customData.Removed.Count} removed) custom data changes. Skill levels updated.");
     }
 }
 

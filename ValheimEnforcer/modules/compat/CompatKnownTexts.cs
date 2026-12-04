@@ -1,6 +1,4 @@
-using System;
 using System.Collections.Generic;
-using System.Linq;
 using static ValheimEnforcer.common.DataObjects;
 
 namespace ValheimEnforcer.modules.compat {
@@ -33,7 +31,7 @@ namespace ValheimEnforcer.modules.compat {
     /// ExtraSlots backup from tracking while newCharacterClearCustomData still clears it.
     ///
     /// Everything here must be safe off the main thread: the CharacterStore worker runs these checks through
-    /// full-save ingestion. That is why the config value is mirrored into a volatile array refreshed from the
+    /// full-save ingestion, which is why the config value is mirrored into a PrefixList refreshed from the
     /// main thread instead of the ConfigEntry being read directly.
     /// </summary>
     internal static class CompatKnownTexts {
@@ -41,61 +39,29 @@ namespace ValheimEnforcer.modules.compat {
         // Matched by prefix rather than by exact key, because these keys are composed rather than fixed -
         // EpicMMO builds one per attribute out of an enum name - and because a mod that namespaces its keys
         // by plugin name (the convention EpicMMO's own compendium filter relies on) is covered whole by a
-        // single entry. Admin-configurable for the same reason CompatCustomData's list is not: the set of
-        // mods doing this is open-ended, and an admin should not need a new build to add one.
-        //
-        // Replaced wholesale rather than mutated, so a worker thread that read the array a moment ago keeps
-        // reading a consistent snapshot. Defaults to the shipped value so anything running before config
-        // binding behaves like a default installation.
-        private static volatile string[] prefixes = ParsePrefixes(DefaultPrefixes);
-
+        // single entry. Defaults to the shipped value so anything running before config binding behaves like
+        // a default installation.
         internal const string DefaultPrefixes = "EpicMMOSystem";
 
-        // The raw string the current array was parsed from, so a config reload that changes nothing does not
-        // allocate. Only ever touched on the main thread, in RefreshPrefixes.
-        private static string parsedFrom = DefaultPrefixes;
+        private static readonly PrefixList prefixes = new PrefixList(DefaultPrefixes);
 
-        /// <summary>Main thread only. Re-reads the config value; wired to its SettingChanged so a config
-        /// reload or a server sync takes effect immediately.</summary>
+        /// <summary>Main thread only. Wired to the setting's SettingChanged so a config reload or a server
+        /// sync takes effect immediately.</summary>
         internal static void RefreshPrefixes() {
-            string raw = ValConfig.KnownTextPassthroughPrefixes == null
+            prefixes.Refresh(ValConfig.KnownTextPassthroughPrefixes == null
                 ? DefaultPrefixes
-                : ValConfig.KnownTextPassthroughPrefixes.Value ?? "";
-            if (raw == parsedFrom) { return; }
-            prefixes = ParsePrefixes(raw);
-            parsedFrom = raw;
-        }
-
-        private static string[] ParsePrefixes(string raw) {
-            if (string.IsNullOrEmpty(raw)) { return new string[0]; }
-            return raw.Split(',').Select(entry => entry.Trim()).Where(entry => entry.Length > 0).ToArray();
+                : ValConfig.KnownTextPassthroughPrefixes.Value);
         }
 
         /// <summary>Whether this known-text key belongs to a mod rather than to the compendium. An empty
         /// prefix list turns pass-through off entirely, which is why no separate boolean exists.</summary>
         internal static bool IsPassthroughKey(string key) {
-            if (string.IsNullOrEmpty(key)) { return false; }
-            string[] current = prefixes;
-            for (int i = 0; i < current.Length; i++) {
-                if (key.StartsWith(current[i], StringComparison.Ordinal)) { return true; }
-            }
-            return false;
+            return prefixes.Matches(key);
         }
 
-        /// <summary>Removes pass-through keys from a tracked or stored known-text dictionary, in place.
-        /// Null-safe, and a no-op when no prefixes are configured.</summary>
+        /// <summary>Removes pass-through keys from a tracked or stored known-text dictionary, in place.</summary>
         internal static void StripPassthroughKeys(IDictionary<string, string> knownTexts) {
-            if (knownTexts == null || knownTexts.Count == 0 || prefixes.Length == 0) { return; }
-            List<string> doomed = null;
-            foreach (string key in knownTexts.Keys) {
-                if (!IsPassthroughKey(key)) { continue; }
-                if (doomed == null) { doomed = new List<string>(); }
-                doomed.Add(key);
-            }
-            if (doomed == null) { return; }
-            foreach (string key in doomed) {
-                knownTexts.Remove(key);
-            }
+            prefixes.StripMatching(knownTexts);
         }
 
         /// <summary>

@@ -481,30 +481,6 @@ namespace ValheimEnforcer.common {
             }
         }
 
-        public class ItemValidatorResult {
-            public PackedItem SavedItemRef { get; set; }
-            public ItemDrop.ItemData CharacterItemRef { get; set; }
-            [DefaultValue(false)]
-            public bool Validated { get; set; }
-            public string ValidationMessage { get; set; }
-            public ValidationSummary ValidationResult { get; set; }
-        }
-
-        public class ValidationSummary {
-            [DefaultValue(false)]
-            public bool NameAndStackMatch { get; set; }
-            [DefaultValue(false)]
-            public bool QualityMatch { get; set; }
-            [DefaultValue(false)]
-            public bool CustomDataMatch { get; set; }
-            [DefaultValue(false)]
-            public bool DurabilityMatch { get; set; }
-
-            public bool IsValid() {
-                return NameAndStackMatch && QualityMatch && CustomDataMatch && DurabilityMatch;
-            }
-        }
-
         [Serializable]
         public class PackedStatusEffect {
             // This is effectively the remaining TTL
@@ -586,7 +562,7 @@ namespace ValheimEnforcer.common {
         //   m_durability  - drains continuously (Attack, Humanoid.DrainEquipedItemDurability) without ever firing
         //                   Inventory.Changed, so including it would make every delta a full inventory replace the
         //                   moment any unrelated change happened to flush. Durability is reconciled by the full
-        //                   save pushes instead, and enforced separately by CharacterManager.ValidateItems.
+        //                   save pushes instead, and enforced separately at join (JoinItemMatcher).
         //   m_gridpos,
         //   m_equipped    - identity is what the player possesses, not where it sits or whether it is worn.
         //   confiscated*,
@@ -657,7 +633,7 @@ namespace ValheimEnforcer.common {
             /// m_dropPrefab.name straight threw a NullReferenceException on such an item and took the whole join
             /// validation pass down with it. Returning false instead lets each caller decide, and there is
             /// deliberately no fallback to m_shared.m_name: that is a localization token ("$item_bow"), not a
-            /// prefab name, so writing it into a save would produce an entry AddToInventory can never resolve.
+            /// prefab name, so writing it into a save would produce an entry TryAddToInventory can never resolve.
             /// </summary>
             internal static bool TryPrefabName(ItemDrop.ItemData item, out string prefabName) {
                 prefabName = item?.m_dropPrefab?.name;
@@ -703,10 +679,10 @@ namespace ValheimEnforcer.common {
                 };
             }
 
-            // Quality 0 means "unset" in older saves and is treated as 1 everywhere else (see AddToInventory and
-            // CharacterManager.ValidateItems), so normalise here too - otherwise a legacy save would churn one
+            // Quality 0 means "unset" in older saves and is treated as 1 everywhere else (see TryAddToInventory and
+            // JoinItemMatcher), so normalise here too - otherwise a legacy save would churn one
             // spurious remove/add pair for every item on the first flush after a join.
-            private static int NormalizedQuality(int quality) {
+            internal static int NormalizedQuality(int quality) {
                 return quality == 0 ? 1 : quality;
             }
 
@@ -722,7 +698,7 @@ namespace ValheimEnforcer.common {
                 return crafterName ?? "";
             }
 
-            private static bool CustomDataEquals(Dictionary<string, string> a, Dictionary<string, string> b) {
+            internal static bool CustomDataEquals(Dictionary<string, string> a, Dictionary<string, string> b) {
                 // Keys a compat mod stamps onto items at save time and prunes again during play
                 // (CompatCustomData.IsIgnoredItemKey) are not part of the item's identity: two honest
                 // captures of the same item routinely disagree about them, and counting them made a
@@ -792,70 +768,77 @@ namespace ValheimEnforcer.common {
                 }
             }
 
-            public void AddToInventory(Player player, bool use_position) {
+            internal enum NoRoom { Keep, DropAtPlayer }
+
+            internal enum AddResult { Placed, Dropped, NoRoom, UnknownPrefab }
+
+            /// <summary>
+            /// Puts this saved item into a live inventory: into the cell it was saved in when that cell is free -
+            /// for a mod that keeps worn gear in inventory rows (Path of Valheiman, ExtraSlots) that cell is what
+            /// makes it worn - and otherwise wherever the inventory puts new items. Equipped again if it was.
+            /// <paramref name="noRoom"/> decides what happens when it fits nowhere.
+            /// </summary>
+            internal AddResult TryAddToInventory(Player player, NoRoom noRoom) {
                 Inventory inv = player.GetInventory();
+                GameObject prefab = PrefabManager.Instance.GetPrefab(prefabName);
+                if (prefab == null || prefab.GetComponent<ItemDrop>() == null) {
+                    Logger.LogError($"Could not find an item prefab named {prefabName} (crafter '{m_crafterName}', {m_crafterID}); it cannot be added to the inventory.");
+                    return AddResult.UnknownPrefab;
+                }
+                // Instantiated the way vanilla's Inventory.Load builds an item from a save, so a mod that sets an
+                // item up in ItemDrop.Awake sees this one too.
                 ZNetView.m_forceDisableInit = true;
-                GameObject refGo = PrefabManager.Instance.GetPrefab(prefabName);
-                if (refGo == null) {
-                    Logger.LogError($"Could not find prefab with name {prefabName} for item with crafter name {m_crafterName} and crafter ID {m_crafterID}. This item will not be added to the inventory.");
+                GameObject instance;
+                try {
+                    instance = UnityEngine.Object.Instantiate(prefab);
+                } finally {
                     ZNetView.m_forceDisableInit = false;
-                    return;
                 }
-                GameObject instancedGo = UnityEngine.GameObject.Instantiate(refGo);
-                ZNetView.m_forceDisableInit = false;
-                ItemDrop itemdrop = instancedGo.GetComponent<ItemDrop>();
-                itemdrop.m_itemData.m_stack = m_stack;
-                itemdrop.m_itemData.m_durability = m_durability;
-                if (m_quality == 0) {
-                    itemdrop.m_itemData.m_quality = 1;
-                } else {
-                    itemdrop.m_itemData.m_quality = m_quality;
-                }
-                itemdrop.m_itemData.m_variant = m_variant;
-                itemdrop.m_itemData.m_worldLevel = m_worldlevel;
-                itemdrop.m_itemData.m_crafterID = m_crafterID;
-                if (m_crafterName == null) {
-                    itemdrop.m_itemData.m_crafterName = "";
-                } else {
-                    itemdrop.m_itemData.m_crafterName = m_crafterName;
-                }
-                // Copy rather than hand over the dictionary: the join-time restore feeds items straight from the
-                // tracked baseline (CharacterManager.LoadAndValidatePlayer), so sharing it would let the live item
-                // mutate the baseline it was restored from. The empty fallback keeps a legacy save that carries no
-                // custom data from handing vanilla a null dictionary.
-                itemdrop.m_itemData.m_customData = CopyCustomData(m_customdata) ?? new Dictionary<string, string>();
-                itemdrop.m_itemData.m_pickedUp = true; // Its not the real object, but it gets picked up like a real object.
+                try {
+                    ItemDrop.ItemData item = instance.GetComponent<ItemDrop>().m_itemData;
+                    item.m_stack = m_stack;
+                    item.m_quality = NormalizedQuality(m_quality);
+                    item.m_variant = m_variant;
+                    item.m_worldLevel = m_worldlevel;
+                    item.m_crafterID = m_crafterID;
+                    item.m_crafterName = NormalizedCrafterName(m_crafterName);
+                    // A copy: the join restore hands over entries of the tracked baseline itself.
+                    item.m_customData = CopyCustomData(m_customdata) ?? new Dictionary<string, string>();
+                    item.m_pickedUp = true;
+                    item.m_equipped = false;
+                    if (item.m_dropPrefab == null) { item.m_dropPrefab = prefab; }
+                    // After the custom data, which a mod may read the maximum from. Starter-loadout entries carry
+                    // float.MaxValue.
+                    item.m_durability = Mathf.Min(m_durability, item.GetMaxDurability());
 
-                bool placed = false;
-
-                // Restore into the exact saved slot when we have one. ExtraSlots equipment slots sit outside the
-                // normal grid flow, so they have to be tried before the generic add - AddItem(item) would reflow
-                // the item into an ordinary bag slot instead. The positional overload returns false without adding
-                // anything when the target slot is occupied or out of grid range, so the result must be checked.
-                bool wantSavedSlot = use_position
-                    || (ModCompatability.IsExtraSlotsEnabled && modules.compat.ExtraSlots.API.IsGridPositionASlot(m_gridpos));
-                if (wantSavedSlot) {
-                    itemdrop.m_itemData.m_gridPos = m_gridpos;
-                    placed = inv.AddItem(itemdrop.m_itemData, itemdrop.m_itemData.m_stack, m_gridpos.x, m_gridpos.y);
-                    if (!placed) {
-                        Logger.LogDebug($"Saved grid position {m_gridpos} for {prefabName} is occupied or out of range, falling back to the first free slot.");
+                    bool added = false;
+                    ItemDrop.ItemData landed = null;
+                    int x = m_gridpos.x;
+                    int y = m_gridpos.y;
+                    if (x >= 0 && y >= 0 && x < inv.m_width && y < inv.m_height && inv.GetItemAt(x, y) == null) {
+                        // Vanilla's positional add puts a copy in the cell, so that copy is the one to equip.
+                        added = inv.AddItem(item, item.m_stack, x, y);
+                        if (added) { landed = inv.GetItemAt(x, y); }
                     }
-                }
+                    if (!added && inv.CanAddItem(item)) {
+                        added = inv.AddItem(item);
+                        // A stackable item can be added by topping up stacks already there, leaving nothing to equip.
+                        if (added && inv.ContainsItem(item)) { landed = item; }
+                    }
 
-                // Inventory.CanAddItem returns true when there IS room for the item.
-                if (!placed && inv.CanAddItem(itemdrop.m_itemData)) {
-                    placed = inv.AddItem(itemdrop.m_itemData);
+                    if (!added) {
+                        if (noRoom == NoRoom.Keep) { return AddResult.NoRoom; }
+                        Logger.LogWarning($"No room for {prefabName} x{m_stack} in {player.GetPlayerName()}'s inventory; dropping it at their feet.");
+                        ItemDrop.DropItem(item, item.m_stack, player.transform.position, player.transform.rotation);
+                        return AddResult.Dropped;
+                    }
+                    if (m_equipped && landed != null && !player.EquipItem(landed, false)) {
+                        Logger.LogDebug($"{prefabName} was handed back but could not be equipped again.");
+                    }
+                    return AddResult.Placed;
+                } finally {
+                    UnityEngine.Object.Destroy(instance);
                 }
-
-                if (!placed) {
-                    Logger.LogDebug($"Dropping item {prefabName} at player position because it cannot be added to the inventory.");
-                    ItemDrop.DropItem(itemdrop.m_itemData, itemdrop.m_itemData.m_stack, player.gameObject.transform.position, player.gameObject.transform.rotation);
-                } else if (m_equipped) {
-                    // Restore the equipped status, but only for an item that actually made it into the inventory -
-                    // equipping a dropped item leaves the player in a desynced "equipped but not carried" state.
-                    player.EquipItem(itemdrop.m_itemData);
-                }
-                UnityEngine.Object.Destroy(instancedGo);
             }
         }
 
@@ -1285,7 +1268,7 @@ namespace ValheimEnforcer.common {
             }
 
             /// <summary>Tracks a live item. Returns false when the item has no resolvable prefab name: such an
-            /// entry could never be matched against a later snapshot or handed back by AddToInventory, and a list
+            /// entry could never be matched against a later snapshot or handed back by TryAddToInventory, and a list
             /// of them would fuzzy-match each other in RemoveFromPlayerItems, so it is skipped rather than
             /// recorded.</summary>
             public bool AddItemToPlayerItems(ItemDrop.ItemData item) {
@@ -1339,9 +1322,10 @@ namespace ValheimEnforcer.common {
             /// hold. Matching on the id also makes a repeated push idempotent, so a full save that gets sent twice
             /// (or one that gets dropped and re-sent) neither duplicates nor loses a confiscation.
             /// </summary>
-            /// <returns>How many new entries were appended.</returns>
-            public int MergeConfiscatedItems(List<PackedItem> incoming) {
-                if (incoming == null || incoming.Count == 0) { return 0; }
+            /// <returns>The entries appended; empty when there were none.</returns>
+            public List<PackedItem> MergeConfiscatedItems(List<PackedItem> incoming) {
+                List<PackedItem> added = new List<PackedItem>();
+                if (incoming == null || incoming.Count == 0) { return added; }
                 if (ConfiscatedItems == null) { ConfiscatedItems = new List<PackedItem>(); }
 
                 HashSet<string> known = new HashSet<string>();
@@ -1351,14 +1335,27 @@ namespace ValheimEnforcer.common {
                     }
                 }
 
-                int added = 0;
                 foreach (PackedItem candidate in incoming) {
                     if (candidate == null || string.IsNullOrEmpty(candidate.confiscationId)) { continue; }
                     if (!known.Add(candidate.confiscationId)) { continue; } // already recorded
                     ConfiscatedItems.Add(candidate);
-                    added++;
+                    added.Add(candidate);
                 }
                 return added;
+            }
+
+            /// <summary>The server's record of what a client confiscated at join. That check runs on the client, so
+            /// this line is the only place a server admin sees which item went and why.</summary>
+            public static string DescribeConfiscations(List<PackedItem> items) {
+                const int shown = 10;
+                List<string> parts = new List<string>();
+                for (int i = 0; i < items.Count && i < shown; i++) {
+                    PackedItem item = items[i];
+                    parts.Add($"{item.prefabName} x{item.m_stack} ({(string.IsNullOrEmpty(item.confiscatedReason) ? "no reason given" : item.confiscatedReason)})");
+                }
+                string text = string.Join("; ", parts.ToArray());
+                if (items.Count > shown) { text += $"; and {items.Count - shown} more"; }
+                return text;
             }
 
             /// <summary>Records that this mod lowered a skill. Pure data - safe on the CharacterStore worker.</summary>

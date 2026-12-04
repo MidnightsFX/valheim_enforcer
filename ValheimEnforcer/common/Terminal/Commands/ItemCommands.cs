@@ -145,7 +145,9 @@ namespace ValheimEnforcer.common {
             // would fall through to the offline path and write them into a save they are not about to
             // reload. Hand them straight over instead.
             if (IsLocalCharacter(name)) {
-                foreach (PackedItem item in change.Taken) { item.AddToInventory(Player.m_localPlayer, false); }
+                using (modules.compat.CompatAdventureBackpacks.BypassMoveProtection()) {
+                    foreach (PackedItem item in change.Taken) { item.TryAddToInventory(Player.m_localPlayer, PackedItem.NoRoom.DropAtPlayer); }
+                }
                 ConfiscatedItems.Persist(account, name, change.Character);
                 if (ValConfig.InternalStorageMode.Value) { InternalDataStore.SaveAccountCharacter(change.Character); }
                 ConfiscatedItems.ClearTrackedLocally(prefabs);
