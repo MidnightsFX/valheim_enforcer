@@ -29,7 +29,7 @@ namespace ValheimEnforcerModSync {
 
         public const string PluginGUID = ModSyncApi.AddonGuid;
         public const string PluginName = "ValheimEnforcerModSync";
-        public const string PluginVersion = "1.0.0";
+        public const string PluginVersion = "1.0.1";
 
         // The first ValheimEnforcer with ModSyncApi.
         private const string MinimumEnforcerVersion = "0.37.0";
