@@ -7,6 +7,7 @@
 
 extends:  jotunn-mono
 assembly: ValheimEnforcerModSync
+author_name: MidnightMods
 
 # Thunderstore is deliberately off: this is distributed as a GitHub release only. The manifest still declares
 # MidnightMods-ValheimEnforcer, so Gale and r2modman can import the zip as a local mod; release ValheimEnforcer
