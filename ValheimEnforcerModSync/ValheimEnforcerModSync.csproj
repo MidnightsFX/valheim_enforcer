@@ -32,7 +32,6 @@
     <EmbeddedResource Include="assets\ve-modsync-linux-x64" LogicalName="ValheimEnforcer.modsync.linux-x64" />
     <EmbeddedResource Include="assets\ve-modsync-macos-x64" LogicalName="ValheimEnforcer.modsync.macos-x64" />
     <None Remove="assets\**" />
-    <None Remove="Package\**" />
   </ItemGroup>
 
   <ItemGroup>

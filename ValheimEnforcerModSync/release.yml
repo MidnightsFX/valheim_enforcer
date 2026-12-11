@@ -16,6 +16,9 @@ publish:
   strata-arcnxs:
     enabled: true
 
+  discord:
+    enabled: true
+
   github:
     enabled: true
     # The repository's latest release stays ValheimEnforcer's.
