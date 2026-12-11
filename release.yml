@@ -6,6 +6,7 @@
 
 extends:  jotunn
 assembly: ValheimEnforcer
+author_name: MidnightMods
 
 deploy:
   enabled: true
@@ -22,7 +23,6 @@ publish:
 
   thunderstore:
     enabled: true
-    author_name: MidnightMods          # the Thunderstore TEAM, not your username
     communities: [valheim]
     categories: []                    # optional
     has_nsfw_content: false           # optional, default false
@@ -30,5 +30,4 @@ publish:
   hexium:
     enabled: false
     base_url: https://valheim.hexium.gg   # required: the community subdomain
-    author_name: MidnightMods
     communities: [valheim]
