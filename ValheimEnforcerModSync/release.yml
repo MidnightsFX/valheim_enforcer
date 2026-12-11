@@ -12,6 +12,9 @@ assembly: ValheimEnforcerModSync
 # MidnightMods-ValheimEnforcer, so Gale and r2modman can import the zip as a local mod; release ValheimEnforcer
 # first, since the dependency check wants that version on Thunderstore.
 publish:
+  strata-arcnxs:
+    enabled: true
+
   github:
     enabled: true
     # The repository's latest release stays ValheimEnforcer's.
