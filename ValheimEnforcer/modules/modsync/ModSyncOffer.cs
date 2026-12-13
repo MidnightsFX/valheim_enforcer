@@ -1,5 +1,6 @@
 using BepInEx;
 using HarmonyLib;
+using System;
 using System.Collections.Generic;
 using ValheimEnforcer.API;
 using ValheimEnforcer.common;
@@ -12,8 +13,8 @@ namespace ValheimEnforcer.modules.modsync {
     /// separate mod sync add-on does that, reading the plan through <see cref="ModSyncApi"/>.
     ///
     /// The offer comes only from a server whose admin turned on OfferModDownloads. The server never sends code:
-    /// its list, which every client receives in the handshake anyway, names Thunderstore packages and the file
-    /// hashes it will accept.
+    /// its list, which every client receives in the handshake anyway, names packages and the file hashes it will
+    /// accept.
     /// </summary>
     internal static class ModSyncOffer {
 
@@ -53,7 +54,7 @@ namespace ValheimEnforcer.modules.modsync {
         }
 
         /// <summary>The plan for the server that offered, against what this game has loaded. Null without an offer.</summary>
-        internal static ModSyncPlan BuildPlan() {
+        internal static ModSyncPlan BuildPlan(Func<string, string> refuseSite) {
             if (offer == null || ModManager.ModSettings == null) { return null; }
             Dictionary<string, string> dllPaths = new Dictionary<string, string>();
             foreach (KeyValuePair<string, BaseUnityPlugin> plugin in ModManager.ActiveMods) {
@@ -62,7 +63,7 @@ namespace ValheimEnforcer.modules.modsync {
             }
             // Never turned off, whatever the server says: this mod, Jotunn it runs on, and the add-on doing the fix.
             string[] protectedIds = { global::ValheimEnforcer.ValheimEnforcer.PluginGUID, Jotunn.Main.ModGuid, ModSyncApi.AddonGuid };
-            return ModSyncPlan.Build(ModManager.ModSettings, offer, dllPaths, Paths.PluginPath, protectedIds);
+            return ModSyncPlan.Build(ModManager.ModSettings, offer, dllPaths, Paths.PluginPath, protectedIds, refuseSite);
         }
 
         /// <summary>A new connection attempt starts with no offer; the next server has to make its own.</summary>

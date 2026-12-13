@@ -21,9 +21,10 @@ namespace ValheimEnforcerModSync {
     /// Without the server's offer there is nothing to show; without the player's setting the window explains
     /// what would change and how to allow it, and installs nothing.
     ///
-    /// The server never sends code. Its mod list names Thunderstore packages and the file hashes it will accept,
-    /// and this downloads those exact versions from thunderstore.io itself and refuses anything that does not
-    /// hash to what the server recorded.
+    /// The server never sends code. Its mod list names packages and the file hashes it will accept, and this
+    /// downloads those exact versions from Thunderstore, Hexium or a Strata host itself and refuses anything that
+    /// does not hash to what the server recorded. A Strata host can be anybody's, and the server picks both the host
+    /// and the hashes, so only hosts the player has listed are used (<see cref="RefuseSite"/>).
     ///
     /// Flow: the connection error window gets a button (<see cref="ModSyncWindow"/>); the player reviews the plan
     /// and agrees; the packages are downloaded, checked and staged on a worker thread (<see cref="Start"/>); then
@@ -67,6 +68,17 @@ namespace ValheimEnforcerModSync {
             get { return ValheimEnforcerModSync.AllowServerModInstalls != null && ValheimEnforcerModSync.AllowServerModInstalls.Value; }
         }
 
+        /// <summary>Why packages on a site are not installed, or null when they are. For <see cref="ModSyncApi.BuildPlan(Func{string, string})"/>.</summary>
+        internal static string RefuseSite(string site) {
+            if (site == PackageSite.ThunderstoreKind || site == PackageSite.HexiumKind) { return null; }
+            List<PackageSite> allowed = PackageSite.ParseHosts(ValheimEnforcerModSync.AllowedStrataHosts.Value, out List<string> unreadable);
+            if (unreadable.Count > 0) {
+                Logger.LogWarning($"AllowedStrataHosts: ignoring {string.Join(", ", unreadable.ToArray())}. Write each host as 'mods.example.com', separated by commas.");
+            }
+            if (allowed.Any(host => host.Label == site)) { return null; }
+            return $"it comes from the Strata host {site}, which you have not allowed. If you trust that host, add it to AllowedStrataHosts under [Client config] in BepInEx/config/{ValheimEnforcerModSync.ConfigFileName}, restart Valheim and join again";
+        }
+
         /// <summary>Downloads, checks and stages every package in the plan on a worker thread.</summary>
         internal static void Start(PlanInfo plan) {
             if (phase == Phase.Working || plan == null) { return; }
@@ -106,10 +118,13 @@ namespace ValheimEnforcerModSync {
                     token.ThrowIfCancellationRequested();
                     PackageInfo package = plan.Installs[i];
                     status = $"Downloading {package.Spec} ({i + 1} of {count})";
-                    string url = ThunderstoreHttp.DownloadUrlFor(package.Owner, package.Name, package.Version);
-                    using (MemoryStream archive = ThunderstoreHttp.DownloadCapped(url, limits.MaxArchiveBytes, token, out string why)) {
+                    if (!PackageSpec.TryParse(package.Spec, out PackageSpec spec) || spec.Version == null) {
+                        Fail($"The server names a package this add-on cannot read: {package.Spec}.");
+                        return;
+                    }
+                    using (MemoryStream archive = PackageHttp.Download(spec, limits.MaxArchiveBytes, token, out FetchError error)) {
                         if (archive == null) {
-                            Fail($"Could not download {package.Spec}: {why}.");
+                            Fail($"Could not download {spec.Coordinates} from {package.Site}: {error}.");
                             return;
                         }
                         status = $"Checking {package.Spec} ({i + 1} of {count})";

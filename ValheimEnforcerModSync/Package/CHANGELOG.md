@@ -1,3 +1,7 @@
+**1.1.0**
+- Mods can now be installed from Hexium.
+- Mods can now be installed from Strata hosts you have allowed.
+
 **1.0.1**
 - Released to Strata
 

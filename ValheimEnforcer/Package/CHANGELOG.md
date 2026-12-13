@@ -1,3 +1,12 @@
+**0.40.0**
+---
+```
+- Servers can now validate mods against Hexium and Strata packages, disabled by default.
+    - Please note, Hexium recompiles mods infrequently which can result in SHA256 mismatches
+    - Some authors also upload different builds to Hexium vs Thunderstore, which can also result in SHA256 mismatches
+- A mod package that could not be downloaded is now tried again without restarting the server.
+```
+
 **0.39.0**
 ---
 ```

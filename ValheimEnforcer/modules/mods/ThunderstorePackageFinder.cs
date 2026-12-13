@@ -16,15 +16,17 @@ using ValheimEnforcer.common;
 namespace ValheimEnforcer.modules.mods {
 
     /// <summary>
-    /// Server side: fills in the Thunderstore package of Mods.yaml entries that have none, so they can be offered
-    /// to players (OfferModDownloads) and resolved (ResolveThunderstoreHashes) without an admin writing each one.
+    /// Server side: fills in the package of Mods.yaml entries that have none, so they can be offered to players
+    /// (OfferModDownloads) and resolved (ResolveThunderstoreHashes) without an admin writing each one.
     ///
     /// Two sources, in order:
     /// 1. The mod's own folder. r2modman and Gale install a package to BepInEx/plugins/Owner-Name/ with its
-    ///    manifest.json beside it, which names the package and the version installed. No network.
-    /// 2. A search on thunderstore.io by the mod's name. A hit is only trusted after downloading that exact
-    ///    version and finding the plugin in it - and, for a mod the server runs itself, finding the very file the
-    ///    server has, by hash. Anything less would be guessing at which package a name means.
+    ///    manifest.json beside it, which names the package and the version installed. No network. It does not say
+    ///    which site the package came from; <see cref="ThunderstoreResolver"/> settles that when it downloads it.
+    /// 2. A lookup on each site this server may contact (<see cref="PackageSites"/>). A hit is only trusted after
+    ///    downloading that exact version and finding the plugin in it - and, for a mod the server runs itself,
+    ///    finding the very file the server has, by hash. Anything less would be guessing at which package a name
+    ///    means.
     ///
     /// What it fills in is marked with packageSource, and only those entries are ever touched again: a
     /// thunderstorePackage an admin wrote is theirs. Marked entries are re-derived when the mod is updated, so a
@@ -33,10 +35,8 @@ namespace ValheimEnforcer.modules.mods {
     internal static class ThunderstorePackageFinder {
 
         internal const string SourceManifest = "Manifest";
-        internal const string SourceLookup = "Thunderstore";
 
         private const string ListingUrl = "https://thunderstore.io/api/cyberstorm/listing/valheim/";
-        private const long MaxListingBytes = 4L * 1024 * 1024;
         private const int MaxSearchTerms = 3;
         private const int MaxCandidatesPerMod = 3;
 
@@ -58,17 +58,17 @@ namespace ValheimEnforcer.modules.mods {
             internal string CurrentSpec;
         }
 
-        /// <summary>A lookup's answer. A null Spec means "not on Thunderstore at this version".</summary>
+        /// <summary>A lookup's answer. A null Package means "on none of the sites at this version".</summary>
         private sealed class Found {
             internal string PluginId;
-            internal string Spec;
+            internal PackageSpec Package;
             internal string LocalHash;
             internal string Version;
         }
 
         private static readonly ConcurrentQueue<Found> found = new ConcurrentQueue<Found>();
-        // "pluginId|version" this session has already searched for and not found. Not persisted, so a restart (or
-        // an update of the mod) is a fresh try, and a mod that is not on Thunderstore costs one search per start.
+        // What this session has already searched for and not found, from MissKey. Not persisted, so a restart (or an
+        // update of the mod) is a fresh try, and a mod that is published nowhere costs one search per start.
         private static readonly HashSet<string> notFound = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static volatile bool running;
         private static volatile bool runQueued;
@@ -79,7 +79,7 @@ namespace ValheimEnforcer.modules.mods {
 
         internal static void RequestRun(string reason) {
             if (!Enabled) { return; }
-            Logger.LogDebug($"Thunderstore package fill requested ({reason}).");
+            Logger.LogDebug($"Package fill requested ({reason}).");
             runQueued = true;
         }
 
@@ -114,14 +114,36 @@ namespace ValheimEnforcer.modules.mods {
         /// </summary>
         private static bool Ours(DataObjects.Mod mod) {
             if (string.IsNullOrWhiteSpace(mod.ThunderstorePackage)) { return true; }
-            return string.Equals(mod.PackageSource, SourceManifest, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(mod.PackageSource, SourceLookup, StringComparison.OrdinalIgnoreCase);
+            return IsFromManifest(mod) || PackageSite.IsKind(mod.PackageSource);
+        }
+
+        /// <summary>Whether the entry's package came from an installed manifest.json, which leaves its site open.</summary>
+        internal static bool IsFromManifest(DataObjects.Mod mod) {
+            return string.Equals(mod.PackageSource, SourceManifest, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Records the site a manifest's package turned out to be on. Any other entry already names its own.</summary>
+        internal static void NoteSite(DataObjects.Mod mod, PackageSpec found) {
+            if (!IsFromManifest(mod) || !SamePackage(mod.ThunderstorePackage, found.Coordinates)) { return; }
+            mod.ThunderstorePackage = found.ToString();
+        }
+
+        /// <summary>Whether a package names the same owner, name and version, whichever site it names.</summary>
+        private static bool SamePackage(string package, string coordinates) {
+            return PackageSpec.TryParse(package, out PackageSpec spec)
+                && string.Equals(spec.Coordinates, coordinates, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string MissKey(string pluginId, string version, string sites) {
+            return pluginId + "|" + version + "|" + sites;
         }
 
         private static void Run() {
             DataObjects.Mods settings = ModManager.ModSettings;
             bool changed = false;
             List<Candidate> lookups = new List<Candidate>();
+            List<PackageSite> sites = PackageSites.Enabled();
+            string siteNames = string.Join(", ", sites.Select(site => site.Label).ToArray());
 
             foreach (KeyValuePair<string, DataObjects.Mod> entry in Entries(settings)) {
                 DataObjects.Mod mod = entry.Value;
@@ -132,20 +154,20 @@ namespace ValheimEnforcer.modules.mods {
 
                 string fromManifest = ManifestSpec(candidate.DllPath, Paths.PluginPath, out candidate.ManifestName, out candidate.ManifestVersion);
                 if (fromManifest != null) {
-                    changed |= Apply(mod, entry.Key, fromManifest, SourceManifest);
+                    string known = SamePackage(mod.ThunderstorePackage, fromManifest) ? mod.ThunderstorePackage : fromManifest;
+                    changed |= Apply(mod, entry.Key, known, SourceManifest);
                     continue;
                 }
 
-                string version = ThunderstoreVersion(candidate.ManifestVersion ?? candidate.Version);
+                string version = PackageVersion(candidate.ManifestVersion ?? candidate.Version);
                 // Something we looked up before, still at the version it was found for, needs nothing.
-                if (string.Equals(mod.PackageSource, SourceLookup, StringComparison.OrdinalIgnoreCase)
-                    && ThunderstoreResolver.TryParseSpec(mod.ThunderstorePackage, out string owner, out string name, out string pinned)) {
-                    if (pinned == version) { continue; }
-                    candidate.KnownOwner = owner;
-                    candidate.KnownName = name;
+                if (PackageSite.IsKind(mod.PackageSource) && PackageSpec.TryParse(mod.ThunderstorePackage, out PackageSpec before)) {
+                    if (before.Version == version) { continue; }
+                    candidate.KnownOwner = before.Owner;
+                    candidate.KnownName = before.Name;
                 }
                 lock (notFound) {
-                    if (notFound.Contains(entry.Key + "|" + version)) { continue; }
+                    if (notFound.Contains(MissKey(entry.Key, version, siteNames))) { continue; }
                 }
                 lookups.Add(candidate);
             }
@@ -161,32 +183,34 @@ namespace ValheimEnforcer.modules.mods {
             long cap = (long)ValConfig.ThunderstoreMaxArchiveMB.Value * 1024 * 1024;
             running = true;
             reportPending = true;
-            Logger.LogInfo($"Looking up {lookups.Count} mod(s) on Thunderstore to fill in their package: {string.Join(", ", lookups.Select(c => c.PluginId).ToArray())}.");
+            Logger.LogInfo($"Looking up {lookups.Count} mod(s) on {siteNames} to fill in their package: {string.Join(", ", lookups.Select(c => c.PluginId).ToArray())}.");
             Task.Run(() => {
                 try {
+                    HashSet<PackageSite> silent = new HashSet<PackageSite>();
                     foreach (Candidate candidate in lookups) {
-                        string spec;
+                        PackageSpec package;
                         bool conclusive;
                         try {
-                            spec = Lookup(candidate, cap, CancellationToken.None, out conclusive);
+                            package = Lookup(candidate, sites, silent, cap, CancellationToken.None, out conclusive);
                         } catch (Exception e) {
-                            // No network, most likely. One mod's failure is not a reason to skip the rest.
-                            Logger.LogInfo($"Could not look up {candidate.PluginId} on Thunderstore: {e.Message}");
+                            // An unreadable archive, say. One mod's failure is not a reason to skip the rest.
+                            Logger.LogInfo($"Could not look up {candidate.PluginId}: {e.Message}");
                             continue;
                         }
-                        if (spec != null) {
-                            found.Enqueue(new Found { PluginId = candidate.PluginId, Spec = spec });
+                        if (package != null) {
+                            found.Enqueue(new Found { PluginId = candidate.PluginId, Package = package });
                             continue;
                         }
-                        lock (notFound) { notFound.Add(candidate.PluginId + "|" + ThunderstoreVersion(candidate.ManifestVersion ?? candidate.Version)); }
-                        // Only a definite "not there" takes away a package found before. Thunderstore being
-                        // unreachable says nothing about the mod, and the package stays until it can be asked.
-                        if (conclusive && candidate.CurrentSpec != null) {
-                            found.Enqueue(new Found { PluginId = candidate.PluginId, Spec = null, LocalHash = candidate.LocalHash, Version = candidate.Version });
+                        // Only a definite "not there" is remembered, or takes away a package found before. A site
+                        // being unreachable says nothing about the mod.
+                        if (!conclusive) { continue; }
+                        lock (notFound) { notFound.Add(MissKey(candidate.PluginId, PackageVersion(candidate.ManifestVersion ?? candidate.Version), siteNames)); }
+                        if (candidate.CurrentSpec != null) {
+                            found.Enqueue(new Found { PluginId = candidate.PluginId, LocalHash = candidate.LocalHash, Version = candidate.Version });
                         }
                     }
                 } catch (Exception e) {
-                    Logger.LogWarning($"Thunderstore package lookup failed: {e.Message}");
+                    Logger.LogWarning($"Package lookup failed: {e.Message}");
                 } finally {
                     running = false;
                 }
@@ -209,7 +233,7 @@ namespace ValheimEnforcer.modules.mods {
                 && string.Equals(mod.PackageSource, source, StringComparison.OrdinalIgnoreCase)) {
                 return false;
             }
-            Logger.LogInfo($"Filled in the Thunderstore package of {pluginId}: {spec} (from {(source == SourceManifest ? "its manifest.json" : "a Thunderstore lookup")}).");
+            Logger.LogInfo($"Filled in the package of {pluginId}: {spec} (from {(source == SourceManifest ? "its manifest.json" : "a lookup by name")}).");
             mod.ThunderstorePackage = spec;
             mod.PackageSource = source;
             return true;
@@ -230,7 +254,7 @@ namespace ValheimEnforcer.modules.mods {
             if (ModManager.ModsFileEditedSince(modsFileStamp)) {
                 // The admin edited the file while the lookups ran. Their edit wins; look again against it.
                 while (found.TryDequeue(out Found _)) { }
-                Logger.LogInfo("Mods.yaml changed while Thunderstore packages were being looked up; not overwriting it. Looking again against the new file.");
+                Logger.LogInfo("Mods.yaml changed while packages were being looked up; not overwriting it. Looking again against the new file.");
                 runQueued = true;
                 return;
             }
@@ -242,19 +266,19 @@ namespace ValheimEnforcer.modules.mods {
                 if (settings == null) { continue; }
                 foreach (KeyValuePair<string, DataObjects.Mod> entry in Entries(settings)) {
                     if (entry.Key != result.PluginId || !Ours(entry.Value)) { continue; }
-                    if (result.Spec != null) {
-                        changed |= Apply(entry.Value, entry.Key, result.Spec, SourceLookup);
+                    if (result.Package != null) {
+                        changed |= Apply(entry.Value, entry.Key, result.Package.ToString(), result.Package.Site.Kind);
                         continue;
                     }
                     string dropped = entry.Value.ThunderstorePackage;
                     if (DropPackage(entry.Value, recordLocal ? result.LocalHash : null, result.Version)) {
                         changed = true;
-                        Logger.LogInfo($"Dropped the Thunderstore package of {entry.Key} ({dropped}): version {result.Version} is not on Thunderstore, or is not the build this server runs. "
+                        Logger.LogInfo($"Dropped the package of {entry.Key} ({dropped}): version {result.Version} is not published on a site this server may contact, or is not the build this server runs. "
                             + (string.IsNullOrEmpty(result.LocalHash) ? "It has no recorded file hash until it is found again." : "Clients are checked against this server's own file again."));
                     }
                 }
             }
-            if (changed) { Persist("filled from Thunderstore lookups"); }
+            if (changed) { Persist("filled from package lookups"); }
         }
 
         private static void Persist(string why) {
@@ -275,14 +299,14 @@ namespace ValheimEnforcer.modules.mods {
             List<string> anyVersion = new List<string>();
             foreach (KeyValuePair<string, DataObjects.Mod> entry in Entries(settings)) {
                 if (!entry.Value.IsVersioned()) { anyVersion.Add(entry.Key); }
-                else if (!modsync.ModSyncPlan.TryPinnedSpec(entry.Value, out string _)) { missingPackage.Add(entry.Key); }
+                else if (!modsync.ModSyncPlan.TryPinnedSpec(entry.Value, out _)) { missingPackage.Add(entry.Key); }
                 else if (!entry.Value.HasRecordedHash()) { missingHash.Add(entry.Key); }
             }
             if (anyVersion.Count > 0) {
                 Logger.LogInfo($"OfferModDownloads: these mods are listed without a version, so any version is allowed and they are neither file-checked nor offered to players: {string.Join(", ", anyVersion.ToArray())}.");
             }
             if (missingPackage.Count > 0) {
-                Logger.LogInfo($"OfferModDownloads: these mods cannot be offered to players because no Thunderstore package is known for them: {string.Join(", ", missingPackage.ToArray())}. Give them a 'thunderstorePackage' in Mods.yaml.");
+                Logger.LogInfo($"OfferModDownloads: these mods cannot be offered to players because no package is known for them: {string.Join(", ", missingPackage.ToArray())}. Give them a 'thunderstorePackage' in Mods.yaml.");
             }
             if (missingHash.Count > 0) {
                 Logger.LogInfo($"OfferModDownloads: these mods cannot be offered to players because the server has no file hash for them: {string.Join(", ", missingHash.ToArray())}. Turn on ResolveThunderstoreHashes, or pin a hash by hand.");
@@ -296,7 +320,7 @@ namespace ValheimEnforcer.modules.mods {
         ///
         /// Leaving it would be worse than having none. Once ResolveThunderstoreHashes has recorded a package's
         /// hashes they outrank the server's own file (only Local hashes are refreshed at startup), so a mod the
-        /// server has since updated to a build that is not on Thunderstore would go on demanding the old one of
+        /// server has since updated to a build that is not published would go on demanding the old one of
         /// every client. A mod the server runs goes back to its own file's hash; one it does not run is left
         /// without a hash until a package is found again. Hashes an admin pinned (Manual) are not touched.
         /// </summary>
@@ -304,7 +328,7 @@ namespace ValheimEnforcer.modules.mods {
             if (mod == null || string.IsNullOrEmpty(mod.PackageSource) || string.IsNullOrEmpty(mod.ThunderstorePackage)) { return false; }
             mod.ThunderstorePackage = null;
             mod.PackageSource = null;
-            if (string.Equals(mod.HashSource, HashPolicy.SourceThunderstore, StringComparison.OrdinalIgnoreCase)) {
+            if (PackageSite.IsKind(mod.HashSource)) {
                 if (!string.IsNullOrEmpty(localHash)) {
                     mod.AcceptedHashes = new List<string> { localHash };
                     mod.HashSource = HashPolicy.SourceLocal;
@@ -349,7 +373,7 @@ namespace ValheimEnforcer.modules.mods {
                 string suffix = "-" + name;
                 if (!folder.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) { return null; }
                 string spec = folder.Substring(0, folder.Length - suffix.Length) + "-" + name + "-" + version;
-                return ThunderstoreResolver.TryParseSpec(spec, out _, out _, out string parsedVersion) && parsedVersion != null ? spec : null;
+                return PackageSpec.TryParse(spec, out PackageSpec parsed) && parsed.Version != null ? spec : null;
             } catch (Exception e) {
                 Logger.LogDebug($"Could not read the package manifest beside {dllPath}: {e.Message}");
                 return null;
@@ -357,11 +381,11 @@ namespace ValheimEnforcer.modules.mods {
         }
 
         /// <summary>
-        /// A plugin version as Thunderstore writes one, Major.Minor.Patch, or null. BepInEx versions are
-        /// System.Version, so "1.2" and "1.2.3.0" are both normal; a fourth part other than 0 has no Thunderstore
+        /// A plugin version as a package writes one, Major.Minor.Patch, or null. BepInEx versions are
+        /// System.Version, so "1.2" and "1.2.3.0" are both normal; a fourth part other than 0 has no package
         /// equivalent.
         /// </summary>
-        internal static string ThunderstoreVersion(string version) {
+        internal static string PackageVersion(string version) {
             if (string.IsNullOrEmpty(version)) { return null; }
             try {
                 System.Version v = new System.Version(version);
@@ -382,67 +406,87 @@ namespace ValheimEnforcer.modules.mods {
             return s.ToString();
         }
 
-        /// <summary>Whether every request a lookup made got an answer, so that "not found" can be believed.</summary>
+        /// <summary>What one mod's lookup learns along the way.</summary>
         private sealed class LookupState {
+            /// <summary>Some request got no answer, so that "not found" cannot be believed.</summary>
             internal bool Unanswered;
+            /// <summary>Packages whose name matched the mod's on the sites searched so far.</summary>
+            internal readonly List<KeyValuePair<string, string>> Hits = new List<KeyValuePair<string, string>>();
         }
 
         /// <summary>
-        /// Finds the package for one mod on thunderstore.io and proves it, or returns null. Worker thread.
+        /// Finds the package for one mod on the first of <paramref name="sites"/> that has it and proves it, or
+        /// returns null. Worker thread.
         ///
-        /// <paramref name="conclusive"/> says whether a null can be trusted: true when Thunderstore answered every
-        /// search and download (a version that does not exist is an answer), false when any of them failed to get
-        /// one - a timeout, a server error, no network.
+        /// <paramref name="conclusive"/> says whether a null can be trusted: true when every site answered every
+        /// search and download (a version that does not exist is an answer), false when any of them failed to -
+        /// a timeout, a server error, no network. Sites that time out are added to <paramref name="silent"/> and
+        /// not asked again.
         /// </summary>
-        internal static string Lookup(Candidate candidate, long capBytes, CancellationToken token, out bool conclusive) {
-            LookupState state = new LookupState();
-            string spec = Lookup(candidate, capBytes, token, state);
-            conclusive = spec == null && !state.Unanswered;
-            return spec;
-        }
-
-        private static string Lookup(Candidate candidate, long capBytes, CancellationToken token, LookupState state) {
-            string version = ThunderstoreVersion(candidate.ManifestVersion ?? candidate.Version);
+        internal static PackageSpec Lookup(Candidate candidate, List<PackageSite> sites, HashSet<PackageSite> silent, long capBytes, CancellationToken token, out bool conclusive) {
+            conclusive = true;
+            string version = PackageVersion(candidate.ManifestVersion ?? candidate.Version);
             if (version == null) {
-                Logger.LogInfo($"No Thunderstore package looked up for {candidate.PluginId}: its version '{candidate.Version}' is not one Thunderstore can have.");
+                Logger.LogInfo($"No package looked up for {candidate.PluginId}: its version '{candidate.Version}' is not one a package can have.");
                 return null;
             }
 
-            List<KeyValuePair<string, string>> tried = new List<KeyValuePair<string, string>>();
-            foreach (KeyValuePair<string, string> package in Candidates(candidate, token, state)) {
-                if (tried.Count >= MaxCandidatesPerMod) { break; }
-                if (tried.Any(t => string.Equals(t.Key, package.Key, StringComparison.OrdinalIgnoreCase) && string.Equals(t.Value, package.Value, StringComparison.OrdinalIgnoreCase))) { continue; }
-                tried.Add(package);
+            LookupState state = new LookupState();
+            List<string> tried = new List<string>();
+            foreach (PackageSite site in sites) {
+                int downloads = 0;
+                foreach (KeyValuePair<string, string> package in Candidates(candidate, site, silent, token, state)) {
+                    if (silent.Contains(site) || downloads >= MaxCandidatesPerMod) { break; }
+                    if (!PackageSpec.TryParse($"{site.Prefix}{package.Key}-{package.Value}-{version}", out PackageSpec spec)) { continue; }
+                    if (tried.Contains(spec.ToString(), StringComparer.OrdinalIgnoreCase)) { continue; }
+                    tried.Add(spec.ToString());
+                    downloads++;
 
-                string spec = $"{package.Key}-{package.Value}-{version}";
-                if (!ThunderstoreResolver.TryParseSpec(spec, out string owner, out string name, out _)) { continue; }
-                using (MemoryStream archive = ThunderstoreHttp.DownloadCapped(ThunderstoreHttp.DownloadUrlFor(owner, name, version), capBytes, token, out string why)) {
-                    if (archive == null) {
-                        // A 404 is Thunderstore saying the version does not exist; anything else is no answer.
-                        if (why == null || !why.StartsWith("HTTP 404", StringComparison.Ordinal)) { state.Unanswered = true; }
-                        Logger.LogDebug($"{spec} for {candidate.PluginId}: {why}");
-                        continue;
+                    using (MemoryStream archive = PackageHttp.Download(spec, capBytes, token, out FetchError error)) {
+                        if (archive == null) {
+                            NoteError(error, site, silent, state);
+                            Logger.LogDebug($"{spec} for {candidate.PluginId}: {error}");
+                            continue;
+                        }
+                        if (Proves(archive, candidate, out string reason)) { return spec; }
+                        Logger.LogInfo($"{spec} is not the package of {candidate.PluginId}: {reason}.");
                     }
-                    if (Proves(archive, candidate, out string reason)) {
-                        return spec;
-                    }
-                    Logger.LogInfo($"{spec} is not the package of {candidate.PluginId}: {reason}.");
                 }
+                if (silent.Contains(site)) { state.Unanswered = true; }
             }
 
             Logger.LogInfo(tried.Count == 0
-                ? $"No Thunderstore package found for {candidate.PluginId} by its name."
-                : $"No Thunderstore package found for {candidate.PluginId} at version {version} (tried {string.Join(", ", tried.Select(t => t.Key + "-" + t.Value).ToArray())}).");
+                ? $"No package found for {candidate.PluginId} by its name."
+                : $"No package found for {candidate.PluginId} (tried {string.Join(", ", tried.ToArray())}).");
+            conclusive = !state.Unanswered;
             return null;
         }
 
+        /// <summary>A missing package or version is an answer; anything else is none.</summary>
+        private static void NoteError(FetchError error, PackageSite site, HashSet<PackageSite> silent, LookupState state) {
+            if (error.TimedOut) { silent.Add(site); }
+            if (!error.Missing) { state.Unanswered = true; }
+        }
+
         /// <summary>
-        /// Packages that might be this mod: a package found before, then search results whose name matches one of
-        /// the mod's names, a package whose owner matches the plugin id's author first.
+        /// Packages on one site that might be this mod: a package found before, then what the site finds for it.
         /// </summary>
-        private static IEnumerable<KeyValuePair<string, string>> Candidates(Candidate candidate, CancellationToken token, LookupState state) {
+        private static IEnumerable<KeyValuePair<string, string>> Candidates(Candidate candidate, PackageSite site, HashSet<PackageSite> silent, CancellationToken token, LookupState state) {
             if (!string.IsNullOrEmpty(candidate.KnownOwner) && !string.IsNullOrEmpty(candidate.KnownName)) {
                 yield return new KeyValuePair<string, string>(candidate.KnownOwner, candidate.KnownName);
+            }
+
+            // Hexium has no search by name, but it knows which plugin ids its packages declare. It names only the
+            // oldest package when several declare one, so the names that matched on Thunderstore are tried as well.
+            if (site.Equals(PackageSite.Hexium)) {
+                JObject package = PackageHttp.FetchJson(site, PackageHttp.HexiumPackageOf(candidate.PluginId), token, out FetchError error);
+                if (package != null) {
+                    yield return new KeyValuePair<string, string>((string)package["owner"], (string)package["name"]);
+                } else {
+                    NoteError(error, site, silent, state);
+                }
+                foreach (KeyValuePair<string, string> hit in state.Hits.ToList()) { yield return hit; }
+                yield break;
             }
 
             List<string> names = new List<string>();
@@ -458,37 +502,36 @@ namespace ValheimEnforcer.modules.mods {
             string author = candidate.PluginId.IndexOf('.') >= 0 ? Normalize(candidate.PluginId.Substring(0, candidate.PluginId.IndexOf('.'))) : "";
 
             foreach (string term in names.Take(MaxSearchTerms)) {
-                List<KeyValuePair<string, string>> results = Search(term, token, state);
-                foreach (KeyValuePair<string, string> hit in results
+                if (silent.Contains(site)) { yield break; }
+                // A package whose owner matches the plugin id's author first.
+                foreach (KeyValuePair<string, string> hit in Search(site, term, silent, token, state)
                     .Where(r => wanted.Contains(Normalize(r.Value)))
                     .OrderBy(r => author.Length > 0 && Normalize(r.Key) == author ? 0 : 1)) {
+                    state.Hits.Add(hit);
                     yield return hit;
                 }
             }
         }
 
-        /// <summary>(owner, name) pairs from one listing search, or none.</summary>
-        private static List<KeyValuePair<string, string>> Search(string term, CancellationToken token, LookupState state) {
+        /// <summary>(owner, name) pairs from one search of Thunderstore or a Strata host, or none.</summary>
+        private static List<KeyValuePair<string, string>> Search(PackageSite site, string term, HashSet<PackageSite> silent, CancellationToken token, LookupState state) {
             List<KeyValuePair<string, string>> results = new List<KeyValuePair<string, string>>();
-            string url = ListingUrl + "?q=" + Uri.EscapeDataString(term) + "&ordering=most-downloaded&page=1&nsfw=true&deprecated=true";
-            using (MemoryStream body = ThunderstoreHttp.DownloadCapped(url, MaxListingBytes, token, out string why)) {
-                if (body == null) {
-                    state.Unanswered = true;
-                    Logger.LogDebug($"Thunderstore search for '{term}' failed: {why}");
-                    return results;
-                }
-                try {
-                    JObject json = JObject.Parse(Encoding.UTF8.GetString(body.ToArray()));
-                    if (!(json["results"] is JArray hits)) { return results; }
-                    foreach (JToken hit in hits) {
-                        string owner = (string)hit["namespace"];
-                        string name = (string)hit["name"];
-                        if (!string.IsNullOrEmpty(owner) && !string.IsNullOrEmpty(name)) { results.Add(new KeyValuePair<string, string>(owner, name)); }
-                    }
-                } catch (Exception e) {
-                    state.Unanswered = true;
-                    Logger.LogDebug($"Thunderstore search for '{term}' returned something unreadable: {e.Message}");
-                }
+            string query = "?q=" + Uri.EscapeDataString(term);
+            bool strata = site.Host != null;
+            string url = strata ? PackageHttp.StrataPackages(site) + query : ListingUrl + query + "&ordering=most-downloaded&page=1&nsfw=true&deprecated=true";
+            JObject json = PackageHttp.FetchJson(site, url, token, out FetchError error);
+            if (json == null) {
+                // A missing search page is no answer either: it means this is not the address of one.
+                if (error.TimedOut) { silent.Add(site); }
+                state.Unanswered = true;
+                Logger.LogDebug($"Search of {site.Label} for '{term}' failed: {error}");
+                return results;
+            }
+            if (!(json[strata ? "packages" : "results"] is JArray hits)) { return results; }
+            foreach (JToken hit in hits) {
+                string owner = (string)hit["namespace"];
+                string name = (string)hit["name"];
+                if (!string.IsNullOrEmpty(owner) && !string.IsNullOrEmpty(name)) { results.Add(new KeyValuePair<string, string>(owner, name)); }
             }
             return results;
         }

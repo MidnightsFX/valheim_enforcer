@@ -10,7 +10,7 @@ using ValheimEnforcer.API;
 namespace ValheimEnforcerModSync {
 
     /// <summary>
-    /// Turns one downloaded Thunderstore archive into files staged for install, after proving it is the build the
+    /// Turns one downloaded package archive into files staged for install, after proving it is the build the
     /// server checks for.
     ///
     /// Two passes over the archive, which is already in memory. The first reads and hashes every DLL and decides

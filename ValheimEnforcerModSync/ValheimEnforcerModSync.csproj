@@ -37,7 +37,8 @@
   <ItemGroup>
     <!-- One source for the only code that fetches a mod archive, compiled into both assemblies, so the client
          download is held to exactly the allowlist, redirect check and byte cap the server's resolver uses. -->
-    <Compile Include="..\ValheimEnforcer\modules\mods\ThunderstoreHttp.cs" Link="Shared\ThunderstoreHttp.cs" />
+    <Compile Include="..\ValheimEnforcer\modules\mods\PackageHttp.cs" Link="Shared\PackageHttp.cs" />
+    <Compile Include="..\ValheimEnforcer\modules\mods\PackageSpec.cs" Link="Shared\PackageSpec.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -45,6 +46,11 @@
     <Reference Include="System.Core" />
     <Reference Include="System.Net.Http" />
     <Reference Include="System.IO.Compression" />
+    <!-- Valheim's own copy; never shipped with the mod. PackageHttp reads Hexium's JSON with it. -->
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>$(VALHEIM_MANAGED)\Newtonsoft.Json.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
   </ItemGroup>
 
   <ItemGroup>

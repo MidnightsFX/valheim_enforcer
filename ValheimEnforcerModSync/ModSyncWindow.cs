@@ -27,6 +27,7 @@ namespace ValheimEnforcerModSync {
         // The Jotunn window the button was added to, so each window gets exactly one.
         private GameObject handledWindow;
         private PlanInfo plan;
+        private bool needsConsent;
 
         private GameObject dialog;
         private Text body;
@@ -47,8 +48,10 @@ namespace ValheimEnforcerModSync {
                 Transform window = GUIManager.CustomGUIFront.transform.Find(JotunnWindowName);
                 if (window != null && window.gameObject != handledWindow) {
                     handledWindow = window.gameObject;
-                    plan = ModSyncApi.BuildPlan();
-                    if (plan != null && plan.HasWork) {
+                    needsConsent = false;
+                    plan = ModSyncApi.BuildPlan(RefuseSite);
+                    // A host the player has not allowed is worth the window too: they can allow it.
+                    if (plan != null && (plan.HasWork || needsConsent)) {
                         AddFixButton(window);
                     } else if (plan != null && plan.Unfixable.Count > 0) {
                         // Info, not Debug: with nothing to install there is no button, and this line is then the
@@ -59,6 +62,12 @@ namespace ValheimEnforcerModSync {
             }
 
             if (dialog != null) { Refresh(); }
+        }
+
+        private string RefuseSite(string site) {
+            string refusal = ModSync.RefuseSite(site);
+            if (refusal != null) { needsConsent = true; }
+            return refusal;
         }
 
         /// <summary>
@@ -135,9 +144,10 @@ namespace ValheimEnforcerModSync {
 
         private string Compose() {
             string text = "<color=#FFA13C>This server can fix your mods</color>\n"
-                + "Every package comes from thunderstore.io, at the exact version this server pinned, and is checked against the file hashes the server recorded before anything is installed.\n\n"
+                + "Every package is downloaded from the site named beside it, at the exact version this server pinned, and is checked against the file hashes the server recorded before anything is installed.\n\n"
                 + PlanText.Describe(plan);
 
+            if (!plan.HasWork) { return text; }
             if (!ModSync.CanInstallHere) {
                 return text + "Installing mods for you is not available on this system. Use the list above to fix them by hand.";
             }

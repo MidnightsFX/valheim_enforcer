@@ -19,9 +19,9 @@ namespace ValheimEnforcerModSync {
         internal static string Describe(PlanInfo plan) {
             StringBuilder text = new StringBuilder();
             if (plan.Installs.Count > 0) {
-                text.AppendLine("<color=#FFA13C>Install or update from Thunderstore:</color>");
+                text.AppendLine("<color=#FFA13C>Install or update:</color>");
                 foreach (PackageInfo package in plan.Installs) {
-                    text.AppendLine($"  • {package.Owner}-{package.Name} {package.Version}");
+                    text.AppendLine($"  • {package.Owner}-{package.Name} {package.Version} from {package.Site}");
                     foreach (string reason in package.Reasons) { text.AppendLine($"      {reason}"); }
                     foreach (string replaced in package.ReplacedDlls) { text.AppendLine($"      replaces {Shown(plan, replaced)}"); }
                 }

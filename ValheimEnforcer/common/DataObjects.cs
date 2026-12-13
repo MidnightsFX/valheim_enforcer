@@ -104,7 +104,7 @@ namespace ValheimEnforcer.common {
 
             /// <summary>
             /// Server side: every hash considered valid for this mod; matching any one of them passes. A list
-            /// rather than a single value because one Thunderstore archive can ship several DLLs and, when the
+            /// rather than a single value because one package archive can ship several DLLs and, when the
             /// plugin GUID cannot be read back out of them, any is a candidate. Accepting N hashes for one GUID
             /// does not weaken the check: producing a DLL whose SHA256 equals one of the others is a preimage
             /// attack, and the comparison is per-GUID.
@@ -115,34 +115,39 @@ namespace ValheimEnforcer.common {
             public List<string> AcceptedHashes { get; set; }
 
             /// <summary>
-            /// Provenance of <see cref="AcceptedHashes"/>: "Local", "Manual" or "Thunderstore". Only "Local"
-            /// entries are refreshed by the startup pass, so a hash an admin pinned by hand or one resolved
-            /// from Thunderstore survives a restart instead of being overwritten by whatever this machine
-            /// happens to have on disk.
+            /// Provenance of <see cref="AcceptedHashes"/>: "Local", "Manual", or the kind of site its package was
+            /// resolved from ("Thunderstore", "Hexium", "Strata"). Only "Local" entries are refreshed by the startup
+            /// pass, so a hash an admin pinned by hand or one resolved from a package survives a restart instead
+            /// of being overwritten by whatever this machine happens to have on disk.
             /// </summary>
             [DefaultValue(null)]
             public string HashSource { get; set; }
 
             /// <summary>
             /// What produced <see cref="AcceptedHashes"/>: "local:&lt;version&gt;" for a DLL this machine loads
-            /// itself, or "Owner-Name-Version" for a resolved Thunderstore package. Re-resolution happens only
+            /// itself, or the <see cref="ThunderstorePackage"/> that was resolved. Re-resolution happens only
             /// when this stops matching what we would fetch today, so a restart re-downloads nothing.
             /// </summary>
             [DefaultValue(null)]
             public string HashedFrom { get; set; }
 
             /// <summary>
-            /// Admin authored: the Thunderstore package to resolve hashes from, as "Owner-ModName" or
-            /// "Owner-ModName-Version" - the same dependency string format used in a Thunderstore manifest.
+            /// Admin authored: the package to resolve hashes from, as "Owner-ModName" or "Owner-ModName-Version" -
+            /// the same dependency string format used in a Thunderstore manifest - with "hexium/" in front for one
+            /// on Hexium, or a Strata host and "/" for one there. See <see cref="modules.mods.PackageSpec"/>.
             /// This is the only way the server reaches the network; arbitrary download URLs are deliberately
             /// not supported.
+            ///
+            /// Named for Thunderstore because it came first. The site goes in this value rather than a field of its
+            /// own so that an older client, which would ignore the field, cannot mistake the package for a
+            /// Thunderstore one.
             /// </summary>
             [DefaultValue(null)]
             public string ThunderstorePackage { get; set; }
 
             /// <summary>
             /// Where <see cref="ThunderstorePackage"/> came from when the server filled it in itself:
-            /// "Manifest" (the installed package's manifest.json) or "Thunderstore" (a lookup by the mod's name).
+            /// "Manifest" (the installed package's manifest.json), or the kind of site a lookup found it on.
             /// Null means an admin wrote it, and it is never touched. Filled-in packages are re-derived when the
             /// mod is updated; deleting this field keeps the current value as the admin's own.
             /// </summary>
@@ -192,10 +197,10 @@ namespace ValheimEnforcer.common {
             }
 
             /// <summary>True when the recorded hashes were produced by this mod (the server's own file, or a
-            /// Thunderstore package) rather than typed in by an admin.</summary>
+            /// downloaded package) rather than typed in by an admin.</summary>
             public bool HashesAreAutomatic() {
                 return string.Equals(HashSource, modules.mods.HashPolicy.SourceLocal, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(HashSource, modules.mods.HashPolicy.SourceThunderstore, StringComparison.OrdinalIgnoreCase);
+                    || modules.mods.PackageSite.IsKind(HashSource);
             }
         }
 
@@ -270,7 +275,7 @@ namespace ValheimEnforcer.common {
 
             /// <summary>
             /// Server -> client: this server's admin has turned on OfferModDownloads, so a rejected client may
-            /// offer to install the server's pinned Thunderstore packages. Absent (false) otherwise, and from a
+            /// offer to install the server's pinned packages. Absent (false) otherwise, and from a
             /// server that predates the feature, which a client reads as "no offer".
             /// </summary>
             [DefaultValue(false)]

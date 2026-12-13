@@ -6,7 +6,7 @@ Both sides need ValheimEnforcer installed, but only the **server's** copy decide
 
 - [Mod List](#mod-list) — the four lists, the file format, what is kept up to date for you
 - [Mod File Verification](#mod-file-verification) — SHA256 checks that catch a recompiled mod
-- [Mod Downloads](#mod-downloads) — letting a refused player fix their mods from Thunderstore, with the mod sync add-on
+- [Mod Downloads](#mod-downloads) — letting a refused player fix their mods, with the mod sync add-on
 - [Patchers](#patchers) — the DLLs that load before any plugin
 - [Attestation](#attestation) — proving a mod report was generated for this connection
 - [Admin Bypass](#admin-bypass) — testing a mod against the live server
@@ -91,7 +91,7 @@ The client runs the same comparison against the server's list and shows the resu
 | Any `requiredMods` entry for a mod the server does not have loaded is removed, unless it is marked `keepWhenUnloaded` | `RemoveUnloadedModsFromRequired` *(on)* |
 | A mod's `version` is corrected in whichever list holds it when you update the mod | always |
 | The SHA256 of every plugin the server loads is recorded as its accepted hash | `RecordHashesForLoadedMods` *(on)* |
-| A mod with no `thunderstorePackage` gets one, from its installed package's `manifest.json` or a Thunderstore lookup | `AutoFillThunderstorePackages` *(on)* |
+| A mod with no `thunderstorePackage` gets one, from its installed package's `manifest.json` or a lookup on Thunderstore and any other site you turned on | `AutoFillThunderstorePackages` *(on)* |
 | Mods pinned with a `thunderstorePackage` are downloaded and hashed | `ResolveThunderstoreHashes` *(on)* |
 | The file is rewritten with all of the above | `UpdateLoadedModsOnStartup` *(on)* |
 | The previous file is copied to `Mods.yaml.bak` before each rewrite | always |
@@ -133,6 +133,8 @@ All of these are server-side and synced to admins, so an admin can change them i
 | `ResolveThunderstoreHashes` | Mods | `true` | Downloads and hashes mods pinned with a `thunderstorePackage`, once per pinned version. Turn it off, with `AutoFillThunderstorePackages`, if the server should make no outbound requests |
 | `OfferModDownloads` | Mods | `true` | Lets a refused player who has the mod sync add-on install the mods this server has pinned, and accepts players who carry the add-on — see [Mod Downloads](#mod-downloads) |
 | `AutoFillThunderstorePackages` | Mods | `true` | Fills in `thunderstorePackage` for mods that have none — see [Mod Downloads](#mod-downloads) |
+| `UseHexium` | Mods | `false` | Also lets the server download packages from Hexium — see [Hexium and Strata](#hexium-and-strata) |
+| `StrataHosts` | Mods | *(empty)* | The Strata hosts the server may also download packages from, separated by commas. Server-only, never synced — see [Hexium and Strata](#hexium-and-strata) |
 | `ConfigPollIntervalSeconds` | Advanced | `30` | How often the file is checked for edits |
 | `HashComputeTimeoutSeconds` | Advanced | `30` | Safety valve for a stalled disk during startup hashing, not a tuning knob |
 | `ThunderstoreMaxArchiveMB` | Advanced | `128` | Largest package the resolver will download; bigger ones are skipped and logged |
@@ -177,7 +179,7 @@ Any mod in `Mods.yaml` can override the server setting with `hashEnforcement: Of
 - **Mods the server loads** pin themselves. `RecordHashesForLoadedMods` (on by default) writes the hash of every plugin the server runs into `Mods.yaml` at startup.
 - **Client-only mods** — a UI or QoL plugin the server never loads — need one of:
   - **By hand.** Put the SHA256 in `acceptedHashes` and set `hashSource: Manual`. `Get-FileHash -Algorithm SHA256 <file>.dll` produces it. Nothing else ever overwrites a `Manual` entry.
-  - **From Thunderstore.** Set `thunderstorePackage: Owner-ModName-Version`, or let `AutoFillThunderstorePackages` find it; `ResolveThunderstoreHashes` (on by default) does the rest. The server downloads that package, hashes the DLLs inside it in memory, records them and discards the download. It re-downloads only when you change the pinned version. Only `thunderstore.io` and its CDN hosts (anything under `thunderstore.io`) are ever contacted — arbitrary download URLs are not supported on purpose.
+  - **From its published package.** Set `thunderstorePackage: Owner-ModName-Version`, or let `AutoFillThunderstorePackages` find it; `ResolveThunderstoreHashes` (on by default) does the rest. The server downloads that package, hashes the DLLs inside it in memory, records them and discards the download. It re-downloads only when you change the pinned version. Only `thunderstore.io` and its CDN hosts (anything under `thunderstore.io`) are contacted, plus the sites you turn on under [Hexium and Strata](#hexium-and-strata) — arbitrary download URLs are not supported on purpose.
 
 ```yaml
 requiredMods:
@@ -189,6 +191,40 @@ requiredMods:
     hashEnforcement: Strict
 ```
 
+### Hexium and Strata
+
+A mod that is not on Thunderstore, or whose build there is a different file, can be pinned to a package on [Hexium](https://valheim.hexium.gg) or on a Strata host instead. Both are off until you turn them on in the `Mods` section of the server config:
+
+```ini
+UseHexium = true
+StrataHosts = mods.example.com, strata.example.org:8443
+```
+
+Anyone can run a Strata host, so there is no default one: the server only contacts the hosts you list, over HTTPS (`localhost` may use plain HTTP). `StrataHosts` is read from the server's own file and cannot be changed in game.
+
+Put the site in front of the package in `thunderstorePackage`. With nothing in front it is a Thunderstore package, as before:
+
+| Site | `thunderstorePackage` |
+| --- | --- |
+| Thunderstore | `Owner-ModName-Version` |
+| Hexium | `hexium/Owner-ModName-Version` |
+| Strata | `mods.example.com/Owner-ModName-Version` |
+
+```yaml
+requiredMods:
+  Azumatt.Recycle_N_Reclaim:
+    pluginID: Azumatt.Recycle_N_Reclaim
+    version: 1.4.5
+    name: Recycle_N_Reclaim
+    thunderstorePackage: hexium/Azumatt-Recycle_N_Reclaim-1.4.5
+    keepWhenUnloaded: true
+```
+
+- The package is downloaded and hashed exactly like one from Thunderstore, and a download is never followed to another site. `hashSource` says `Hexium` or `Strata`, and `hashedFrom` names the package.
+- A package you write yourself is only ever fetched from the site it names. If that site is not turned on, the log says so and the mod's hashes stay as they are.
+- Packages the server fills in itself are looked for on Thunderstore first, then Hexium, then each Strata host in the order listed. When the same version is on several sites, the one holding the very file the server runs is used.
+- Players need ValheimEnforcer 0.40.0 and ValheimEnforcerModSync 1.1.0 to be offered these packages. File checks work with any version.
+
 ### Things worth knowing about file verification
 
 - Recorded hashes are sent to clients on purpose, so the disconnect screen can name the mod that failed. They are not secrets — anyone can download the package and hash it themselves.
@@ -196,26 +232,30 @@ requiredMods:
 - **A recorded hash pins the version too.** A different build of a mod is a different file, so a client on another version fails the file check whether or not `enforceVersion` is set on that entry. That rejection is reported as a version mismatch, naming the version to install — "modified mod files" is kept for a file whose version matches the server's and whose contents do not, which is the case where reinstalling actually helps.
 - Plugins loaded from memory rather than from a file (BepInEx ScriptEngine, in-game plugin loaders) cannot be verified. They report as `dynamic` and will be rejected once the server enforces that mod. The client logs a warning about this at startup, before you try to connect.
 - Under `Strict`, enforcement is deferred for mods whose `thunderstorePackage` has not resolved yet, but only until the first resolve pass after server start finishes. That window is bounded and logged; it exists so a restart does not lock everyone out for the few seconds the downloads take.
+- **A package that cannot be downloaded is tried again** after 1, 5 and 30 minutes. If it still fails, the server leaves it until you save `Mods.yaml`, change which sites are allowed, or restart. Each failure is logged with the reason and the time of the next try.
 - BepInEx *patchers* (`BepInEx/patchers/`) are not plugins and are not covered by any of this.
 
 ## Mod Downloads
 
 A player refused for their mods can have them fixed from the connection error window instead of working through the list by hand. ValheimEnforcer works out what the server needs; the installing is done by a separate add-on, **ValheimEnforcerModSync**, which the player installs themselves. ValheimEnforcer on its own never downloads or installs anything for a player, and a player without the add-on sees the usual list of what to change.
 
-It takes two switches, one each side, and neither is enough alone:
+It takes two switches, one each side, and neither is enough alone. Packages on a Strata host need a third, from the player:
 
 | Setting | Where | Default | Effect |
 | --- | --- | --- | --- |
 | `OfferModDownloads` | Server, `Mods` in `MidnightsFX.ValheimEnforcer.cfg` | `true` | The server tells connecting clients they may install from its mod list, and accepts players who carry the add-on |
 | `AllowServerModInstalls` | Player, `Client config` in `MidnightsFX.ValheimEnforcer.ModSync.cfg` | `true` | The player agrees to let a server that offers do so. Local, never synced: it is the player's consent, not the server's. Before 0.37.0 this was in ValheimEnforcer's own config |
+| `AllowedStrataHosts` | Player, same file | *(empty)* | The Strata hosts the player trusts to install mods from, separated by commas. Local, never synced |
 
 ### Getting the add-on
 
-Download `ValheimEnforcerModSync-<version>.zip` from the [GitHub releases](https://github.com/MidnightsFX/valheim_enforcer/releases) (the ones tagged `ValheimEnforcerModSync-v…`). In Gale or r2modman, import the zip as a local mod into the profile you play with; by hand, copy the zip's `plugins` folder contents into `BepInEx/plugins/ValheimEnforcerModSync`. It needs ValheimEnforcer 0.37.0 or later, and keeps working across ValheimEnforcer updates until the interface the two share changes, when it logs that it needs updating and stays off.
+Download `ValheimEnforcerModSync-<version>.zip` from the [GitHub releases](https://github.com/MidnightsFX/valheim_enforcer/releases) (the ones tagged `ValheimEnforcerModSync-v…`). In Gale or r2modman, import the zip as a local mod into the profile you play with; by hand, copy the zip's `plugins` folder contents into `BepInEx/plugins/ValheimEnforcerModSync`. It needs ValheimEnforcer 0.40.0 or later, and keeps working across ValheimEnforcer updates until the interface the two share changes, when it logs that it needs updating and stays off.
 
 **A server that offers fixes accepts the add-on.** With `OfferModDownloads` on, a player carrying ValheimEnforcerModSync (`MidnightsFX.ValheimEnforcer.ModSync`) is not refused for it, even though it is on none of the server's lists. A server with `OfferModDownloads` off refuses it like any other unlisted mod, and says so. An entry for it in `Mods.yaml` always decides instead: list it in `optionalMods` with `acceptedHashes` to check its file, for instance. A host who runs the add-on never has it added to `requiredMods`.
 
-**The server never sends code.** Its mod list already goes to every connecting client, and for a pinned mod that list names a Thunderstore package and the file hashes the server accepts. The client downloads that exact version from `thunderstore.io` itself, checks that the plugin inside hashes to what the server recorded, and refuses the whole batch if anything does not match. So a server can only ever get a player the exact published build it checks for.
+**The server never sends code.** Its mod list already goes to every connecting client, and for a pinned mod that list names a package and the file hashes the server accepts. The client downloads that exact version from the package's own site, checks that the plugin inside hashes to what the server recorded, and refuses the whole batch if anything does not match. So a server can only ever get a player the exact published build it checks for.
+
+**A Strata host needs the player's own consent.** Anyone can run one, and the server names both the host and the hashes, so a matching hash says nothing about whether the host can be trusted. Until the player adds the host to `AllowedStrataHosts`, its mods are listed under *Not fixed automatically* with how to allow it. Thunderstore and Hexium need no such step.
 
 When a server with `OfferModDownloads` on refuses a player who has the add-on, the error window gets a **Fix mods** button. It opens the plan:
 
@@ -229,9 +269,9 @@ Nothing happens until the player presses **Install and restart**. The packages a
 **Only pinned mods can be offered.** An entry needs a `thunderstorePackage` with a version, or one `ResolveThunderstoreHashes` has resolved, *and* recorded hashes. A mod the server loads itself has its hash recorded already, so it only needs the package — and `AutoFillThunderstorePackages` (on by default) fills that in:
 
 1. **From the mod's folder.** r2modman and Gale install a package to `BepInEx/plugins/Owner-Name/` with its `manifest.json`, which names the package and the installed version. No network.
-2. **From Thunderstore.** Failing that, the server searches thunderstore.io by the mod's name. A result is only accepted after downloading that exact version and finding the plugin in it — and, for a mod the server runs, the very file the server runs. A dev build or a mod that is not on Thunderstore gets nothing rather than a guess.
+2. **From the sites.** Failing that, the server searches thunderstore.io by the mod's name, then Hexium by its plugin id and each Strata host by its name, where those are turned on. A result is only accepted after downloading that exact version and finding the plugin in it — and, for a mod the server runs, the very file the server runs. A dev build or an unpublished mod gets nothing rather than a guess.
 
-Filled-in entries are marked `packageSource: Manifest` or `packageSource: Thunderstore` and kept current when the mod updates. If the server is updated to a version that is not on Thunderstore — a dev build, say — the filled-in package is dropped and the mod is checked against the server's own file again, rather than going on demanding the old published build of every client. A `thunderstorePackage` you write yourself has no `packageSource` and is never touched; delete `packageSource` from a filled-in one to make it yours. A client-only mod the server does not run gets its hash from `ResolveThunderstoreHashes` (on by default); with that off it cannot be offered. With `OfferModDownloads` on, the server log says at startup which mods still cannot be offered and why, and a player's log says why when the window had nothing to fix.
+Filled-in entries are marked with a `packageSource` (`Manifest`, `Thunderstore`, `Hexium` or `Strata`) and kept current when the mod updates. If the server is updated to a version that is not published on any of those sites — a dev build, say — the filled-in package is dropped and the mod is checked against the server's own file again, rather than going on demanding the old published build of every client. A `thunderstorePackage` you write yourself has no `packageSource` and is never touched; delete `packageSource` from a filled-in one to make it yours. A client-only mod the server does not run gets its hash from `ResolveThunderstoreHashes` (on by default); with that off it cannot be offered. With `OfferModDownloads` on, the server log says at startup which mods still cannot be offered and why, and a player's log says why when the window had nothing to fix.
 
 ### Things worth knowing about mod downloads
 
@@ -242,7 +282,7 @@ Filled-in entries are marked `packageSource: Manifest` or `packageSource: Thunde
 - **A mod's dependencies are not followed.** Only what is on the server's lists is installed, so a mod needing a library the server does not list will fail to load after the restart. List the library too.
 - **Mod managers are not told.** Gale and r2modman do not know about files written behind their back. A replaced mod folder still shows its old version in the manager, and a profile sync may undo the change.
 - **Replaced mod folders are kept** in `BepInEx/cache/ValheimEnforcer/modsync/replaced`, the last five runs, so a player can put one back by hand. What the script did is written to the player's log on the next start.
-- Only the plugin DLLs the server pinned are checked by hash. The rest of the package comes from the same Thunderstore version over HTTPS, and a Thunderstore version cannot be changed once published.
+- Only the plugin DLLs the server pinned are checked by hash. The rest of the package comes from the same version on the same site over HTTPS, so it is only as trustworthy as that site. A Thunderstore version cannot be changed once published; what a Strata host allows is up to whoever runs it.
 
 ## Patchers
 

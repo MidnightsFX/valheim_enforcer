@@ -52,14 +52,14 @@
     <Reference Include="System.Data" />
     <Reference Include="System.Xml" />
     <Reference Include="System.Net.Http" />
-    <!-- ZipArchive over a stream: reading DLLs inside a downloaded Thunderstore package in memory, and
+    <!-- ZipArchive over a stream: reading DLLs inside a downloaded package in memory, and
          writing the save archives. System.IO.Compression.FileSystem is still deliberately not referenced -
          that is where ZipFile and CreateEntryFromFile live, and both open files with sharing rules of their
          own choosing. The archiver needs FileShare.ReadWrite|Delete, because the game or a backup tool may
          hold a save file open, so it opens each file itself and copies the stream into the entry. -->
     <Reference Include="System.IO.Compression" />
-    <!-- Valheim's own copy, on client and server alike; never shipped with the mod. Reads Thunderstore's
-         JSON when filling in a mod's package (ThunderstorePackageFinder). -->
+    <!-- Valheim's own copy, on client and server alike; never shipped with the mod. Reads the
+         package sites' JSON (PackageHttp, ThunderstorePackageFinder). -->
     <Reference Include="Newtonsoft.Json">
       <HintPath>$(VALHEIM_MANAGED)\Newtonsoft.Json.dll</HintPath>
       <Private>false</Private>

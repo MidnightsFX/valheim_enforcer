@@ -147,23 +147,26 @@ namespace ValheimEnforcer.modules {
             "#",
             "#   acceptedHashes      List of SHA256 hashes this mod's DLL may have. Matching any one passes, so",
             "#                       several builds can be allowed at once. Case insensitive.",
-            "#   hashSource          Where acceptedHashes came from: " + HashPolicy.SourceLocal + ", " + HashPolicy.SourceManual + " or " + HashPolicy.SourceThunderstore + ".",
+            "#   hashSource          Where acceptedHashes came from: " + HashPolicy.SourceLocal + ", " + HashPolicy.SourceManual + ", or the site of the package:",
+            "#                       " + PackageSite.ThunderstoreKind + ", " + PackageSite.HexiumKind + " or " + PackageSite.StrataKind + ".",
             "#                       Only " + HashPolicy.SourceLocal + " entries are refreshed at startup, which is what lets a hash you",
             "#                       pinned by hand survive a restart instead of being overwritten by whatever",
             "#                       this machine happens to have on disk. Set it to " + HashPolicy.SourceManual + " to protect yours.",
-            "#   hashedFrom          Bookkeeping for the above: 'local:<version>', or 'Owner-Name-Version' for a",
-            "#                       resolved package. Re-resolution happens only when this stops matching.",
+            "#   hashedFrom          Bookkeeping for the above: 'local:<version>', or the thunderstorePackage that",
+            "#                       was resolved. Re-resolution happens only when this stops matching.",
             "#   thunderstorePackage 'Owner-ModName' or 'Owner-ModName-Version' - the same dependency string a",
-            "#                       Thunderstore manifest uses. Lets the server offer the mod to players who",
-            "#                       have the mod sync add-on (OfferModDownloads), and with ResolveThunderstoreHashes",
-            "#                       (on by default) the server downloads that package and records its hashes.",
-            "#                       Filled in for you when AutoFillThunderstorePackages is on. Only thunderstore.io",
-            "#                       is ever contacted; download URLs are not supported on purpose.",
+            "#                       Thunderstore manifest uses. For a package on another site, put the site in",
+            "#                       front: 'hexium/Owner-ModName-Version' (needs UseHexium), or the host's address",
+            "#                       for Strata, 'mods.example.com/Owner-ModName-Version' (needs it in StrataHosts).",
+            "#                       Lets the server offer the mod to players who have the mod sync add-on",
+            "#                       (OfferModDownloads), and with ResolveThunderstoreHashes (on by default) the",
+            "#                       server downloads that package and records its hashes. Filled in for you when",
+            "#                       AutoFillThunderstorePackages is on. Download URLs are not supported on purpose.",
             "#   packageSource       Written when the server filled thunderstorePackage in itself: Manifest (the",
-            "#                       installed package's manifest.json) or Thunderstore (a lookup by name). Such",
-            "#                       entries are kept current when the mod updates, and dropped if the new",
-            "#                       version is not on Thunderstore. A thunderstorePackage with no",
-            "#                       packageSource is yours and never touched - delete this line to keep one.",
+            "#                       installed package's manifest.json) or the site a lookup by name found it on.",
+            "#                       Such entries are kept current when the mod updates, and dropped if the new",
+            "#                       version is not published. A thunderstorePackage with no packageSource is",
+            "#                       yours and never touched - delete this line to keep one.",
             "#   hashEnforcement     Per-mod override of the server's HashEnforcement setting: " + HashPolicy.Off + ", " + HashPolicy.WhenKnown + "",
             "#                       or " + HashPolicy.Strict + ".",
             "#",
@@ -245,7 +248,7 @@ namespace ValheimEnforcer.modules {
         .ToArray();
 
         /// <summary>
-        /// Serializes the current mod settings to Mods.yaml. Shared by the startup rewrite and the Thunderstore
+        /// Serializes the current mod settings to Mods.yaml. Shared by the startup rewrite and the package
         /// resolver so both go through the same self-write suppression - otherwise our own write comes straight
         /// back in through the file watcher one poll later.
         /// </summary>
@@ -254,7 +257,7 @@ namespace ValheimEnforcer.modules {
 
         /// <summary>
         /// Whether somebody else has edited Mods.yaml since <paramref name="stamp"/>. The background passes that
-        /// write to it (the Thunderstore package fill and the hash resolve) check this before saving, so an
+        /// write to it (the package fill and the hash resolve) check this before saving, so an
         /// admin's edit made while they worked is never overwritten - but one of those passes saving the file in
         /// the meantime is not an edit to defer to. Treating it as one made each pass throw away the other's
         /// finished work and start again.
@@ -387,6 +390,19 @@ namespace ValheimEnforcer.modules {
                 // happens - admins may connect WITHOUT these too - which is its own reason to get the banner on
                 // an existing install replaced rather than preserved forever.
                 "#   adminOnlyMods   Only admins may connect with these; everyone else is rejected.",
+                // The package fields while Thunderstore was the only site.
+                "#   hashSource          Where acceptedHashes came from: Local, Manual or Thunderstore.",
+                "#   hashedFrom          Bookkeeping for the above: 'local:<version>', or 'Owner-Name-Version' for a",
+                "#                       resolved package. Re-resolution happens only when this stops matching.",
+                "#                       Thunderstore manifest uses. Lets the server offer the mod to players who",
+                "#                       have the mod sync add-on (OfferModDownloads), and with ResolveThunderstoreHashes",
+                "#                       (on by default) the server downloads that package and records its hashes.",
+                "#                       Filled in for you when AutoFillThunderstorePackages is on. Only thunderstore.io",
+                "#                       is ever contacted; download URLs are not supported on purpose.",
+                "#                       installed package's manifest.json) or Thunderstore (a lookup by name). Such",
+                "#                       entries are kept current when the mod updates, and dropped if the new",
+                "#                       version is not on Thunderstore. A thunderstorePackage with no",
+                "#                       packageSource is yours and never touched - delete this line to keep one.",
             }));
 
         /// <summary>
@@ -394,7 +410,7 @@ namespace ValheimEnforcer.modules {
         /// machine runs pin themselves with no manual work.
         ///
         /// Only touches entries with no provenance or a provenance of "Local". A hash an admin pinned by hand,
-        /// or one resolved from a Thunderstore package, is authoritative over whatever this machine happens to
+        /// or one resolved from a package, is authoritative over whatever this machine happens to
         /// have on disk and must survive a restart - otherwise a server whose own copy of a mod had been
         /// tampered with would quietly adopt the tampered hash as the new truth.
         /// </summary>

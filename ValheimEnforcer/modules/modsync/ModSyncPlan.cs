@@ -8,8 +8,8 @@ using ValheimEnforcer.modules.mods;
 namespace ValheimEnforcer.modules.modsync {
 
     /// <summary>
-    /// What the client mod sync would change to get past one server's mod check: which Thunderstore packages to
-    /// install or update, which of the player's mods to turn off, and what it cannot fix.
+    /// What the client mod sync would change to get past one server's mod check: which packages to install or
+    /// update, which of the player's mods to turn off, and what it cannot fix.
     ///
     /// The verdicts follow <see cref="ModManager.ValidateModlist"/> rule for rule - the same list priority, the
     /// same version and file checks - because the server runs that method on the next connection, and a fix
@@ -19,19 +19,16 @@ namespace ValheimEnforcer.modules.modsync {
     /// player and their mod manager).
     ///
     /// Only a description: nothing here downloads or changes a file. The mod sync add-on reads it through
-    /// <see cref="API.ModSyncApi.BuildPlan"/> and does the installing. It lives here, next to the method it
-    /// mirrors, so a change to those rules reaches the add-on without a new build of it.
+    /// <see cref="API.ModSyncApi"/> and does the installing. It lives here, next to the method it mirrors, so a
+    /// change to those rules reaches the add-on without a new build of it.
     ///
     /// Pure: everything it needs is passed in, so it can be exercised without the game.
     /// </summary>
     internal sealed class ModSyncPlan {
 
-        /// <summary>One Thunderstore package to download, at the exact version the server pinned.</summary>
+        /// <summary>One package to download, at the exact version the server pinned.</summary>
         internal sealed class PackageInstall {
-            internal string Spec;
-            internal string Owner;
-            internal string Name;
-            internal string Version;
+            internal PackageSpec Spec;
 
             /// <summary>Plugin id -> the file hashes the server accepts for it. The download must match.</summary>
             internal readonly Dictionary<string, List<string>> AcceptedHashes = new Dictionary<string, List<string>>();
@@ -43,9 +40,6 @@ namespace ValheimEnforcer.modules.modsync {
 
             /// <summary>The player's current copies this package replaces, which have to be turned off.</summary>
             internal readonly List<string> ReplacedDlls = new List<string>();
-
-            /// <summary>The folder name r2modman and Gale give a package, which is where it is installed.</summary>
-            internal string FolderName { get { return $"{Owner}-{Name}"; } }
         }
 
         /// <summary>One of the player's plugins to turn off.</summary>
@@ -64,10 +58,12 @@ namespace ValheimEnforcer.modules.modsync {
 
         private readonly IDictionary<string, string> dllPaths;
         private readonly string pluginsRoot;
+        private readonly Func<string, string> refuseSite;
 
-        private ModSyncPlan(IDictionary<string, string> dllPaths, string pluginsRoot) {
+        private ModSyncPlan(IDictionary<string, string> dllPaths, string pluginsRoot, Func<string, string> refuseSite) {
             this.dllPaths = dllPaths ?? new Dictionary<string, string>();
             this.pluginsRoot = pluginsRoot;
+            this.refuseSite = refuseSite;
         }
 
         /// <param name="client">This machine's report: ActiveMods with the hashes it would send.</param>
@@ -75,8 +71,9 @@ namespace ValheimEnforcer.modules.modsync {
         /// <param name="dllPaths">Plugin id -> the full path of the DLL it was loaded from.</param>
         /// <param name="pluginsRoot">BepInEx/plugins. Nothing outside it is ever renamed.</param>
         /// <param name="protectedIds">Plugins never turned off, whatever the server says - this mod, Jotunn and the mod sync add-on.</param>
-        internal static ModSyncPlan Build(DataObjects.Mods client, DataObjects.Mods server, IDictionary<string, string> dllPaths, string pluginsRoot, ICollection<string> protectedIds) {
-            ModSyncPlan plan = new ModSyncPlan(dllPaths, pluginsRoot);
+        /// <param name="refuseSite">Given the name of the site a package is on, null to install from it or the reason not to.</param>
+        internal static ModSyncPlan Build(DataObjects.Mods client, DataObjects.Mods server, IDictionary<string, string> dllPaths, string pluginsRoot, ICollection<string> protectedIds, Func<string, string> refuseSite) {
+            ModSyncPlan plan = new ModSyncPlan(dllPaths, pluginsRoot, refuseSite);
             client = DataObjects.Mods.Normalized(client);
             server = DataObjects.Mods.Normalized(server);
             string hashMode = server.HashEnforcementMode;
@@ -140,34 +137,17 @@ namespace ValheimEnforcer.modules.modsync {
         }
 
         /// <summary>
-        /// The exact "Owner-Name-Version" to download for an entry, or false when the server has not pinned one.
+        /// The exact package to download for an entry, or false when the server has not pinned one.
         ///
         /// What the server actually hashed wins over what it was asked to hash. When an admin moves a pin to a new
         /// version and the resolve has not happened yet, the recorded hashes still belong to the old one - and
         /// the old one is the build the server will accept, so it is the one worth downloading.
         /// </summary>
-        internal static bool TryPinnedSpec(DataObjects.Mod entry, out string spec) {
+        internal static bool TryPinnedSpec(DataObjects.Mod entry, out PackageSpec spec) {
             spec = null;
             if (entry == null) { return false; }
-            string owner;
-            string name;
-            string version;
-
-            if (string.Equals(entry.HashSource, HashPolicy.SourceThunderstore, StringComparison.OrdinalIgnoreCase)
-                && ThunderstoreResolver.TryParseSpec(entry.HashedFrom, out owner, out name, out version) && version != null) {
-                spec = $"{owner}-{name}-{version}";
-                return true;
-            }
-
-            if (!ThunderstoreResolver.TryParseSpec(entry.ThunderstorePackage, out owner, out name, out version)) { return false; }
-            if (version == null) {
-                // The resolver's own fallback, kept identical so the client reaches for the build the server
-                // would have hashed. A wrong guess is caught by the hash check, not installed.
-                if (entry.Version == null || !ThunderstoreResolver.VersionPart.IsMatch(entry.Version)) { return false; }
-                version = entry.Version;
-            }
-            spec = $"{owner}-{name}-{version}";
-            return true;
+            if (PackageSite.IsKind(entry.HashSource) && PackageSpec.TryParse(entry.HashedFrom, out spec) && spec.Version != null) { return true; }
+            return PackageSpec.TryParseExact(entry.ThunderstorePackage, entry.Version, out spec);
         }
 
         private void AddInstall(string id, DataObjects.Mod authoritative, string reason, string replacingId) {
@@ -177,12 +157,17 @@ namespace ValheimEnforcer.modules.modsync {
                 Unfixable.Add($"{id}: the server lists it without a version, so there is no particular build to install");
                 return;
             }
-            if (!TryPinnedSpec(authoritative, out string spec)) {
-                Unfixable.Add($"{id}: the server names no Thunderstore package for it");
+            if (!TryPinnedSpec(authoritative, out PackageSpec spec)) {
+                Unfixable.Add($"{id}: the server names no package for it");
                 return;
             }
             if (!authoritative.HasRecordedHash()) {
                 Unfixable.Add($"{id}: the server has no recorded file hash for it");
+                return;
+            }
+            string refusal = refuseSite(spec.Site.Label);
+            if (refusal != null) {
+                Unfixable.Add($"{id}: {refusal}");
                 return;
             }
 
@@ -196,10 +181,9 @@ namespace ValheimEnforcer.modules.modsync {
                 }
             }
 
-            ThunderstoreResolver.TryParseSpec(spec, out string owner, out string name, out string version);
-            PackageInstall package = Installs.FirstOrDefault(p => string.Equals(p.Spec, spec, StringComparison.OrdinalIgnoreCase));
+            PackageInstall package = Installs.FirstOrDefault(p => string.Equals(p.Spec.ToString(), spec.ToString(), StringComparison.OrdinalIgnoreCase));
             if (package == null) {
-                package = new PackageInstall { Spec = spec, Owner = owner, Name = name, Version = version };
+                package = new PackageInstall { Spec = spec };
                 Installs.Add(package);
             }
             package.AcceptedHashes[id] = new List<string>(authoritative.AcceptedHashes);

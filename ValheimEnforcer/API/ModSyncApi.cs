@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
@@ -40,9 +41,25 @@ namespace ValheimEnforcer.API {
         /// <summary>"host:port" to rejoin the offering server with +connect, or null when the join cannot be expressed that way.</summary>
         public static string RejoinAddress { get { return ModSyncOffer.RejoinAddress; } }
 
-        /// <summary>The plan for the offering server against what this game has loaded, or null without an offer.</summary>
+        /// <summary>
+        /// The plan for the offering server against what this game has loaded, or null without an offer. For an
+        /// add-on that only knows Thunderstore: packages from anywhere else are under Unfixable.
+        /// </summary>
         public static PlanInfo BuildPlan() {
-            ModSyncPlan plan = ModSyncOffer.BuildPlan();
+            return BuildPlan(site => site == PackageSite.ThunderstoreKind ? null
+                : $"it comes from {site}, which this version of the mod sync add-on cannot install from. Update the add-on");
+        }
+
+        /// <summary>
+        /// The same, for an add-on that can install from other sites. Since 0.40.0.
+        /// </summary>
+        /// <param name="refuseSite">
+        /// Given the <see cref="PackageInfo.Site"/> of a package, null to have it in the plan, or the reason it is
+        /// not installed, which is listed under Unfixable. Refuse any site the add-on does not know. A Strata host
+        /// is one the server chose, so accept only hosts the player has agreed to.
+        /// </param>
+        public static PlanInfo BuildPlan(Func<string, string> refuseSite) {
+            ModSyncPlan plan = ModSyncOffer.BuildPlan(refuseSite);
             return plan == null ? null : new PlanInfo(plan, Paths.PluginPath);
         }
 
@@ -64,7 +81,7 @@ namespace ValheimEnforcer.API {
     /// <summary>What to change to get past one server's mod check, and what cannot be changed automatically.</summary>
     public sealed class PlanInfo {
 
-        /// <summary>Thunderstore packages to install or update, at the exact versions the server pinned.</summary>
+        /// <summary>Packages to install or update, at the exact versions the server pinned.</summary>
         public IReadOnlyList<PackageInfo> Installs { get; }
 
         /// <summary>The player's plugins to turn off.</summary>
@@ -90,11 +107,17 @@ namespace ValheimEnforcer.API {
         }
     }
 
-    /// <summary>One Thunderstore package to download, at the exact version the server pinned.</summary>
+    /// <summary>One package to download, at the exact version the server pinned.</summary>
     public sealed class PackageInfo {
 
-        /// <summary>"Owner-Name-Version".</summary>
+        /// <summary>
+        /// "Owner-Name-Version" for Thunderstore. For the other sites the same with "hexium/", or the Strata host
+        /// and "/", in front.
+        /// </summary>
         public string Spec { get; }
+
+        /// <summary>"Thunderstore", "Hexium", or the address of a Strata host. Since 0.40.0.</summary>
+        public string Site { get; }
         public string Owner { get; }
         public string Name { get; }
         public string Version { get; }
@@ -119,10 +142,11 @@ namespace ValheimEnforcer.API {
         public IReadOnlyList<string> ReplacedDlls { get; }
 
         internal PackageInfo(ModSyncPlan.PackageInstall package) {
-            Spec = package.Spec;
-            Owner = package.Owner;
-            Name = package.Name;
-            Version = package.Version;
+            Spec = package.Spec.ToString();
+            Site = package.Spec.Site.Label;
+            Owner = package.Spec.Owner;
+            Name = package.Spec.Name;
+            Version = package.Spec.Version;
             Dictionary<string, IReadOnlyList<string>> hashes = new Dictionary<string, IReadOnlyList<string>>();
             foreach (KeyValuePair<string, List<string>> entry in package.AcceptedHashes) {
                 hashes[entry.Key] = (entry.Value ?? new List<string>()).ToList().AsReadOnly();

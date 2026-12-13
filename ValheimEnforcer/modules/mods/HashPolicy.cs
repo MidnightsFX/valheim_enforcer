@@ -27,7 +27,6 @@ namespace ValheimEnforcer.modules.mods {
 
         internal const string SourceLocal = "Local";
         internal const string SourceManual = "Manual";
-        internal const string SourceThunderstore = "Thunderstore";
 
         // Per-mod overrides we have already complained about, so a typo logs once rather than once per
         // connecting client.
@@ -111,7 +110,7 @@ namespace ValheimEnforcer.modules.mods {
                     // the one Strict exists to prevent, so the window is bounded: ResolutionSettled flips once
                     // the first pass finishes, success or failure.
                     if (!string.IsNullOrEmpty(authoritative.ThunderstorePackage) && !ThunderstoreResolver.ResolutionSettled) {
-                        Logger.LogInfo($"Thunderstore hash resolution has not settled yet; deferring Strict enforcement for {authoritative.PluginID} on this connection.");
+                        Logger.LogInfo($"Package hash resolution has not settled yet; deferring Strict enforcement for {authoritative.PluginID} on this connection.");
                         return HashVerdict.Pass;
                     }
                     return HashVerdict.NotRecorded;
