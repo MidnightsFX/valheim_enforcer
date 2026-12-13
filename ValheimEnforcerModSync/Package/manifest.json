@@ -6,6 +6,6 @@
   "dependencies": [
     "denikson-BepInExPack_Valheim-5.4.2360",
     "ValheimModding-Jotunn-2.30.3",
-    "MidnightMods-ValheimEnforcer-0.40.0"
+    "MidnightMods-ValheimEnforcer-0.39.0"
   ]
 }
