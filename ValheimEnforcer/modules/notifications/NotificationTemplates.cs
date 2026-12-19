@@ -23,6 +23,7 @@ namespace ValheimEnforcer.modules.notifications {
         ClientContradiction,
         ItemOriginFlagged,
         CheatSuspected,
+        ChatMessages,
     }
 
     /// <summary>
@@ -35,6 +36,7 @@ namespace ValheimEnforcer.modules.notifications {
         ServerStatus,
         Moderation,
         ModMismatch,
+        Chat,
     }
 
     /// <summary>
@@ -77,7 +79,7 @@ namespace ValheimEnforcer.modules.notifications {
         /// under Discord's 4096 so there is room for the rest of the document.
         /// </summary>
         private const int LongTokenLimit = 3900;
-        private static readonly HashSet<string> LongTokens = new HashSet<string>(StringComparer.Ordinal) { "summary" };
+        private static readonly HashSet<string> LongTokens = new HashSet<string>(StringComparer.Ordinal) { "summary", "messages" };
 
         private static NotificationTemplateSet templates;
         private static NotificationTemplateSet defaults;
@@ -166,6 +168,8 @@ namespace ValheimEnforcer.modules.notifications {
                     return NotificationCategory.Moderation;
                 case NotificationEvent.ModMismatch:
                     return NotificationCategory.ModMismatch;
+                case NotificationEvent.ChatMessages:
+                    return NotificationCategory.Chat;
                 case NotificationEvent.ServerStartup:
                 case NotificationEvent.ServerShutdown:
                 case NotificationEvent.WorldSaved:
@@ -194,6 +198,7 @@ namespace ValheimEnforcer.modules.notifications {
                 case NotificationEvent.ClientContradiction: return set.ClientContradiction;
                 case NotificationEvent.ItemOriginFlagged: return set.ItemOriginFlagged;
                 case NotificationEvent.CheatSuspected: return set.CheatSuspected;
+                case NotificationEvent.ChatMessages: return set.ChatMessages;
                 default: return null;
             }
         }
@@ -212,6 +217,7 @@ namespace ValheimEnforcer.modules.notifications {
                 case NotificationEvent.ClientContradiction: set.ClientContradiction = template; break;
                 case NotificationEvent.ItemOriginFlagged: set.ItemOriginFlagged = template; break;
                 case NotificationEvent.CheatSuspected: set.CheatSuspected = template; break;
+                case NotificationEvent.ChatMessages: set.ChatMessages = template; break;
             }
         }
 
@@ -352,6 +358,7 @@ namespace ValheimEnforcer.modules.notifications {
                 { "count", "24" },
                 { "tool", "Anti-cheat tampering" },
                 { "detail", "prefix on CheatDetectorBehaviour.ReportNewDetections by sample.owner (SampleAssembly)" },
+                { "messages", ChatRelay.Format(ChatRelay.Shout, "TestViking", "Hello from the server!") },
             };
         }
 

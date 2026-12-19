@@ -230,6 +230,7 @@ namespace ValheimEnforcer {
         public static ConfigEntry<string> DiscordWebhookUrlServerStatus;
         public static ConfigEntry<string> DiscordWebhookUrlModeration;
         public static ConfigEntry<string> DiscordWebhookUrlModMismatch;
+        public static ConfigEntry<string> DiscordWebhookUrlChat;
         public static ConfigEntry<string> DiscordServerLabel;
         public static ConfigEntry<string> DiscordProxyUrl;
         public static ConfigEntry<bool> DiscordNotifyServerStartup;
@@ -244,6 +245,8 @@ namespace ValheimEnforcer {
         public static ConfigEntry<bool> DiscordNotifyClientContradiction;
         public static ConfigEntry<bool> DiscordNotifyItemOrigin;
         public static ConfigEntry<bool> DiscordNotifyCheatSuspected;
+        public static ConfigEntry<string> RelayChatToDiscord;
+        public static ConfigEntry<bool> RelayModChat;
 
         internal const string ModsFileName = "Mods.yaml";
         internal const string ServerActiveModsFileName = "ServerActiveMods.yaml";
@@ -298,6 +301,7 @@ namespace ValheimEnforcer {
         // activity is a file.
         internal static CustomRPC AuditRequestRPC;
         internal static CustomRPC AuditDataRPC;
+        internal static CustomRPC ChatRelayRPC;
 
         public ValConfig(ConfigFile cf) {
             // ensure all the config values are created
@@ -328,6 +332,7 @@ namespace ValheimEnforcer {
             RecoveryOfferRPC = NetworkManager.Instance.AddRPC("VENFORCE_RECOVERY_OFFER", OnServerReceiveRecoveryOffer, NoClientHandler);
             AuditRequestRPC = NetworkManager.Instance.AddRPC("VENFORCE_AUDIT_REQ", OnServerReceiveAuditRequest, NoClientHandler);
             AuditDataRPC = NetworkManager.Instance.AddRPC("VENFORCE_AUDIT_OUT", NoServerHandler, OnClientReceiveAuditData);
+            ChatRelayRPC = NetworkManager.Instance.AddRPC("VENFORCE_CHAT", ChatRelay.OnServerReceive, NoClientHandler);
 
             SynchronizationManager.Instance.AddInitialSynchronization(CharacterSaveRPC, SendSavedCharacter);
 
@@ -587,12 +592,15 @@ namespace ValheimEnforcer {
 
             AuditExemptAdmins = BindServerConfig("Audit", "AuditExemptAdmins", false, "Whether anyone on the server's adminlist is left out of the audit. OFF by default, unlike every other admin exemption in this mod - and the difference is deliberate. The other exemptions exist because those features punish, and an admin using devcommands should not be kicked for it. This feature only records, so exempting admins buys nothing and puts a blind spot in exactly the accounts that can do the most damage and are the most worth impersonating. Turn it on only if you have a specific reason to stop recording your own staff.");
 
-            // Discord notifications. These are intentionally LOCAL (non-synced) configs: the webhook URL is a secret and must not be synced to clients
-            DiscordWebhookUrl = BindLocalConfig("Discord", "WebhookUrl", "", "Discord webhook URL the server posts notifications to. This is a server-only secret and is never synced to clients. Leave empty to disable. Note: player names are sent to Discord when enabled. Every category falls back to this URL unless it has one of its own, so a server that wants everything in one channel only needs this setting.");
+            // Local rather than synced: a webhook URL is a secret and must not be sent to clients.
+            DiscordWebhookUrl = BindLocalConfig("Discord", "WebhookUrl", "", "Discord webhook URL the server posts notifications to. This is a server-only secret and is never synced to clients. Leave empty to disable. Note: player names are sent to Discord when enabled. Every category except chat falls back to this URL unless it has one of its own, so a server that wants all its notifications in one channel only needs this setting.");
             DiscordWebhookUrlPlayerActivity = BindLocalConfig("Discord", "WebhookUrlPlayerActivity", "", "Webhook URL for player joins and leaves. Leave empty to use WebhookUrl. Set this to keep routine join/leave traffic out of the channel you actually watch - it is by far the noisiest category on a busy server.");
             DiscordWebhookUrlServerStatus = BindLocalConfig("Discord", "WebhookUrlServerStatus", "", "Webhook URL for server startup, shutdown and world-save messages. Leave empty to use WebhookUrl.");
             DiscordWebhookUrlModeration = BindLocalConfig("Discord", "WebhookUrlModeration", "", "Webhook URL for cheat bans and character-limit rejections. Leave empty to use WebhookUrl. This is the one worth pointing at a private moderator channel: the messages name the account behind a ban.");
             DiscordWebhookUrlModMismatch = BindLocalConfig("Discord", "WebhookUrlModMismatch", "", "Webhook URL for connections refused over a mod mismatch. Leave empty to use WebhookUrl. Often worth a support channel of its own, since the message lists exactly which mods the player needs to fix.");
+            DiscordWebhookUrlChat = BindLocalConfig("Discord", "WebhookUrlChat", "", "Webhook URL for in-game chat. Chat never falls back to WebhookUrl and is not posted if this is the same webhook as any of the others, so it needs a webhook of its own. Nothing is posted until RelayChatToDiscord or RelayModChat is turned on as well.");
+            RelayChatToDiscord = BindServerConfig("Discord", "RelayChatToDiscord", ChatRelay.Off, "Which in-game chat is posted to the Discord webhook in WebhookUrlChat. 'Shout' posts shouts, 'ShoutAndSay' also posts normal chat, which in the game only players nearby can read. Whispers and map pings are never posted. Synced, unlike the webhook URLs, because each player's game sends the server its own lines.", new AcceptableValueList<string>(ChatRelay.Off, ChatRelay.Shout, ChatRelay.ShoutAndSay));
+            RelayModChat = BindLocalConfig("Discord", "RelayModChat", false, "Also post chat that other mods hand to Enforcer, such as the Global channel of Clans, to the webhook in WebhookUrlChat. Works with RelayChatToDiscord on or off.");
             DiscordServerLabel = BindLocalConfig("Discord", "ServerLabel", "", "Name for this server in notification messages, available to templates as the {server} placeholder. Empty by default, and no built-in template uses it - set it only if several servers post into the same channel and you need to tell them apart. Deliberately a setting rather than the server's advertised name, so it also works on a player-hosted world.");
             DiscordProxyUrl = BindLocalConfig("Discord", "ProxyUrl", "", "HTTP proxy every webhook post is sent through, for a server whose network blocks Discord. Leave empty to connect directly. Written as http://host:port, or http://user:password@host:port for a proxy that needs a login - percent-encode any ':' or '@' inside the user name or password. SOCKS proxies are not supported, but most proxy clients offer an HTTP port alongside their SOCKS one. The connection to Discord stays encrypted through the proxy, so it sees only that the server is talking to discord.com - never the webhook URL or the messages. If this is set but unusable, nothing is posted rather than falling back to a direct connection. Server only and never synced, like the webhook URLs.");
             DiscordNotifyServerStartup = BindLocalConfig("Discord", "NotifyServerStartup", true, "Post a message when the server comes online.");

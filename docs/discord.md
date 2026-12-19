@@ -6,26 +6,67 @@ Everything below is for when you want more than that — a channel per kind of m
 
 ## One channel or several
 
-Every category falls back to `WebhookUrl`, so a category URL is only worth setting when you want that traffic somewhere else.
+Every category except chat falls back to `WebhookUrl`, so a category URL is only worth setting when you want that traffic somewhere else.
 
 | Setting | Covers |
 | --- | --- |
-| `WebhookUrl` | Everything, unless a category below overrides it |
+| `WebhookUrl` | Everything except chat, unless a category below overrides it |
 | `WebhookUrlPlayerActivity` | Joins and leaves |
 | `WebhookUrlServerStatus` | Startup, shutdown, world saves |
 | `WebhookUrlModeration` | Cheat bans, character-limit rejections, structure detections |
 | `WebhookUrlModMismatch` | Connections refused over mods |
+| `WebhookUrlChat` | [In-game chat](#in-game-chat), and nothing else. Chat never uses `WebhookUrl` |
 
 The usual split is join/leave into a busy activity channel, moderation into somewhere only staff can read — those messages name the account behind a ban — and mod mismatches into wherever players ask for help, since the message already lists what they need to fix.
 
 Leaving `WebhookUrl` empty and setting only one category is fine: that category posts and nothing else does.
 
+## In-game chat
+
+The server can post what players say to a Discord channel. It is off until you do two things:
+
+1. Create a webhook for the channel chat should go to, and put its URL in `WebhookUrlChat`.
+2. Set `RelayChatToDiscord` to `Shout`, or to `ShoutAndSay` to include normal chat as well.
+
+```
+[Shout] **Bjorn**: anyone up for Moder tonight?
+[Say] **Astrid**: wait for me
+```
+
+- **Chat needs a webhook of its own.** It never falls back to `WebhookUrl`, and nothing is posted while `WebhookUrlChat` is the same webhook as one of the others. Discord limits how fast each webhook can post, so a busy chat would otherwise hold up your ban alerts.
+- **Whispers and map pings are never posted**, and neither is the shout the game makes by itself when a player arrives. Normal chat only reaches players nearby in the game, so tell your players before you choose `ShoutAndSay`.
+- **Lines are grouped when chat is busy.** The first line is posted at once, then lines are gathered for about two seconds at a time. When Discord asks the server to slow down, it waits and sends the lines afterwards.
+- **If Discord cannot be reached**, the last 500 lines are kept and posted when it answers again, with a note of how many were skipped.
+- **If the webhook is deleted**, chat stops until you change `WebhookUrlChat` or restart the server. The log says so.
+- **Chat cannot ping anyone or use formatting.** `@everyone`, `**bold**` and the like arrive as typed. Links work but show no preview.
+- **A player can post ten lines in ten seconds.** More than that is left out of Discord, not out of the game.
+- **Chat is never written to the server log.**
+
+This is one way only: messages written in Discord do not appear in the game.
+
+### Chat from other mods
+
+Other mods can send their own chat to the same channel. Turn on `RelayModChat` to allow it; it works whether or not `RelayChatToDiscord` is on.
+
+**Clans** 1.2.3 and later sends its Global channel, shown as `[Global]`. Clan, party and raid chat stay in the game.
+
+**For mod authors:** copy [EnforcerChat.cs](api/EnforcerChat.cs) into your project, declare the soft dependency named in it, and call it on the server:
+
+```csharp
+EnforcerChat.Send("Trade", playerName, "selling 20 iron");
+```
+
+It answers `false` when Enforcer is missing or the relay is off, so it needs no check of its own. Only send chat the whole server may read.
+
 ## Settings
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `WebhookUrl` | *(empty)* | Master switch. Empty means no notifications at all |
-| `WebhookUrl…` *(the four above)* | *(empty)* | Per-category override; empty falls back to `WebhookUrl` |
+| `WebhookUrl` | *(empty)* | Where notifications go, unless a category has a webhook of its own |
+| `WebhookUrlPlayerActivity`, `…ServerStatus`, `…Moderation`, `…ModMismatch` | *(empty)* | Per-category override; empty falls back to `WebhookUrl` |
+| `WebhookUrlChat` | *(empty)* | Webhook for in-game chat. Empty means no chat is posted |
+| `RelayChatToDiscord` | `Off` | Which chat is posted: `Off`, `Shout` or `ShoutAndSay` |
+| `RelayModChat` | `false` | Also post chat handed over by other mods, such as Clans' Global channel |
 | `ServerLabel` | *(empty)* | Name for this server as `{server}` in templates. Only useful when several servers share a channel |
 | `ProxyUrl` | *(empty)* | HTTP proxy to send every post through, for a network that blocks Discord. Empty connects directly — see [Behind a proxy](#behind-a-proxy) |
 | `NotifyServerStartup` | `true` | Server came online |
@@ -39,7 +80,7 @@ Leaving `WebhookUrl` empty and setting only one category is fine: that category 
 | `NotifyStructureFlagged` | `true` | Structure validation caught a player placing something invalid. At most one post per player per minute, however many objects were involved |
 | `NotifyCheatSuspected` | `true` | A medium-confidence sign that a client's anti-cheat was interfered with: its detector patched or stopped, or reports it sent that never arrived. Nobody is kicked or banned for these alone. At most one post per player per minute |
 
-These are deliberately **not** synced to clients — a webhook URL is a password in URL form, and syncing it would hand it to everyone who connects. Edit them in the config file or in Configuration Manager on the server.
+Except for `RelayChatToDiscord`, these are deliberately **not** synced to clients — a webhook URL is a password in URL form, and syncing it would hand it to everyone who connects. Edit them in the config file or in Configuration Manager on the server.
 
 ## Behind a proxy
 
@@ -155,12 +196,15 @@ Then per event:
 | `modMismatch` | `{player}` `{playerId}` `{summary}` `{missingMods}` `{extraMods}` `{versionMismatches}` `{adminOnlyMods}` `{hashMismatches}` `{unverifiedMods}` |
 | `structureFlagged` | `{player}` `{playerId}` `{prefab}` `{position}` `{reason}` `{creator}` `{health}` `{count}` `{action}` |
 | `cheatSuspected` | `{player}` `{playerId}` `{tool}` `{detail}` `{reason}` |
+| `chatMessages` | `{messages}` |
 
 `{summary}` on a mod mismatch is the whole rejection written out as prose, which is what the default shows. The lists beside it are the same information split up, for when you want to say something specific — ping the mod team only when `{hashMismatches}` is involved, or post nothing but `{missingMods}` in a support channel. `{versionMismatches}` names both versions per mod — `com.example.Mod (needs 1.4.2, has 1.3.0)` — and a wrong version lands there even when the file check is what caught it, so `{hashMismatches}` only ever holds a file that fails at the version the server expects.
 
 `{statusColor}` is green after a clean logout and amber after a crash or timeout. The default `playerLeft` uses it as its colour, which is how one template covers both.
 
 On `structureFlagged`, one message covers the whole batch — a cheat tool drops a village in a second, and a post per piece would walk the webhook into Discord's rate limiter. `{count}` is how many objects were involved and `{prefab}`, `{position}`, `{health}` and `{creator}` describe the first of them; the server log has the rest.
+
+`{messages}` is one or more lines of chat, up to 1,800 characters. Discord allows 2,000 in `"content"`, so keep anything you add around it short. Leave `"allowed_mentions"` in the template: it is what keeps players from pinging your server.
 
 Run `enforcer-notify-test playerJoined` to post any event with stand-in data and see the result. It works from the server console or from a connected **admin's** client — in that case the server does the posting and reports back into your console, since the webhook URL is never sent to clients. It ignores the `Notify*` switches but still needs a webhook. `enforcer-notify-test list` names the events.
 
@@ -174,7 +218,7 @@ Non-admins are refused server side, so the command is not a way for a player to 
 - **Values are escaped and truncated for you.** A player called `Bj"orn` cannot break the document, and a long `{summary}` or `{extraMods}` is trimmed rather than being allowed to push the post past Discord's limits.
 - **A mistyped placeholder is left visible** in the message rather than silently blanked, so `{playr}` arrives as `{playr}` and tells you what to fix.
 - **`@everyone` and `@here` work in `content`.** There is no guard against it, and the event you put it on may fire far more often than you expect. Test with a role ping first.
-- **Player names go to Discord** whenever notifications are on. That is the point of the feature, but worth knowing before pointing it at a public channel.
+- **Player names go to Discord** whenever notifications are on, and what players say does too when [chat](#in-game-chat) is. That is the point of the feature, but worth knowing before pointing it at a public channel.
 - **Comments you add are kept.** A `#` note on its own line stays with the entry below it when the mod rewrites the file. One sharing a line with a value is not, because that line gets rewritten.
 - **The world-save message means the save started.** Valheim writes the world on a background thread, so nothing can honestly report the moment it finished. Skipped saves are not announced at all.
 - **Turning an event off costs nothing.** The message is never built, so a server that only wants ban alerts does no work for the rest.

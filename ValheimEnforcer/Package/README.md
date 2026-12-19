@@ -61,7 +61,7 @@ Requires BepInEx, Jotunn and YamlDotNet (handled for you by any mod manager).
 **Emergency crash recovery** — each player holds a sealed, signed snapshot of their own character that only the server can open. After an unclean shutdown the server asks for them back and adopts the ones that verify and are newer. Narrow window, every restore logged, and an honest note about the item duplication it can cause.
 [Full docs →](https://github.com/MidnightsFX/valheim_enforcer/blob/master/docs/crash-recovery.md)
 
-**Discord notifications** — joins, leaves, startup, shutdown, saves, cheat bans and refused connections. Each category can post to a channel of its own, and every message is a template you can rewrite, role pings included. Paste in a webhook URL and it starts posting; nothing else needs configuring. Where Discord is blocked, it can post through an HTTP proxy.
+**Discord notifications** — joins, leaves, startup, shutdown, saves, cheat bans and refused connections. Each category can post to a channel of its own, and every message is a template you can rewrite, role pings included. Paste in a webhook URL and it starts posting; nothing else needs configuring. Where Discord is blocked, it can post through an HTTP proxy. In-game chat can be posted too, to a channel of its own; that part is off until you set it up.
 [Full docs →](https://github.com/MidnightsFX/valheim_enforcer/blob/master/docs/discord.md)
 
 ---

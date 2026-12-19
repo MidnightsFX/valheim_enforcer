@@ -1,3 +1,9 @@
+**0.41.0**
+---
+```
+- In-game chat can now be posted to a Discord channel, disabled by default.
+```
+
 **0.40.0**
 ---
 ```

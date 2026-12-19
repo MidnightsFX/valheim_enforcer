@@ -17,6 +17,7 @@ namespace ValheimEnforcer.modules.notifications {
                 if (!__instance.IsServer()) { return; }
                 AnnouncedPeers.Clear();
                 DiscordNotifier.Initialize();
+                ChatRelay.Initialize();
                 if (ValConfig.DiscordNotifyServerStartup.Value) {
                     DiscordNotifier.Notify(NotificationEvent.ServerStartup);
                 }
@@ -28,6 +29,7 @@ namespace ValheimEnforcer.modules.notifications {
             [HarmonyPrefix]
             private static void Prefix(ZNet __instance) {
                 if (!__instance.IsServer()) { return; }
+                ChatRelay.Shutdown();
                 if (ValConfig.DiscordNotifyServerShutdown.Value) {
                     DiscordNotifier.NotifySync(NotificationEvent.ServerShutdown);
                 }

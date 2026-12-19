@@ -1472,6 +1472,8 @@ namespace ValheimEnforcer.common {
             public string ItemOriginFlagged { get; set; }
             [YamlMember(ScalarStyle = ScalarStyle.Literal)]
             public string CheatSuspected { get; set; }
+            [YamlMember(ScalarStyle = ScalarStyle.Literal)]
+            public string ChatMessages { get; set; }
         }
     }
 }

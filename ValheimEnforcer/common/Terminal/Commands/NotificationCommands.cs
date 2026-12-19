@@ -53,6 +53,10 @@ namespace ValheimEnforcer.common {
             }
 
             NotificationCategory category = NotificationTemplates.CategoryOf(evt);
+            if (category == NotificationCategory.Chat && DiscordNotifier.ChatWebhookProblem() is string chatProblem) {
+                args.Output.Error($"Chat cannot be posted: {chatProblem}.");
+                return;
+            }
             if (!DiscordNotifier.IsValidWebhookUrl(DiscordNotifier.ResolveUrl(category))) {
                 args.Output.Error($"No usable webhook URL for the {category} category. Set Discord.WebhookUrl on the server, or the URL for that category.");
                 return;

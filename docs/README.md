@@ -20,7 +20,7 @@ Full reference for every feature. If you just want the short version, the [proje
 | [Item Origins](item-origins.md) | mixed | Equipment that appears with no crafter and no route into this world (off), and items sitting in inventory slots that inventory does not have (on) |
 | [Save Archives](save-archives.md) | off | Rolling compressed archives of the world **and** the character saves together |
 | [Emergency Crash Recovery](crash-recovery.md) | off | Sealed character snapshots held by clients, adopted back after an unclean shutdown |
-| [Discord Notifications](discord.md) | off | Joins, bans, refusals and server status, with fully rewritable messages |
+| [Discord Notifications](discord.md) | off | Joins, bans, refusals, server status and in-game chat, with fully rewritable messages |
 | [Migrating from ServerCharacters](migration.md) | — | Importing existing characters so nobody loses anything |
 | [Server Management](administration.md) | — | Console commands, memory, and why your admins stopped being admins |
 
@@ -49,7 +49,7 @@ Settings are grouped into these sections in `BepInEx/config/ValheimEnforcer.cfg`
 | `World Privacy` | [World Privacy](world-privacy.md) |
 | `Backups` | [Save Archives](save-archives.md#settings) |
 | `Crash Recovery` | [Emergency Crash Recovery](crash-recovery.md#settings) |
-| `Discord` | [Discord Notifications](discord.md#settings) — **not** synced to clients, because a webhook URL is a password |
+| `Discord` | [Discord Notifications](discord.md#settings) — webhook URLs are **not** synced to clients, because each one is a password |
 | `Advanced` | Timing and memory knobs, listed with the feature each one belongs to |
 
 Files this mod writes live beside the config, in `BepInEx/config/ValheimEnforcer/`:

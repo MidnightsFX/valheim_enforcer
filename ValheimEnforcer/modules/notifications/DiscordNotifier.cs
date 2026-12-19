@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -22,6 +24,7 @@ namespace ValheimEnforcer.modules.notifications {
         internal static void Initialize() {
             bool any = false;
             foreach (NotificationCategory category in (NotificationCategory[])Enum.GetValues(typeof(NotificationCategory))) {
+                if (category == NotificationCategory.Chat) { continue; } // ChatRelay reports on its own webhook.
                 string url = ResolveUrl(category);
                 if (string.IsNullOrWhiteSpace(url)) { continue; }
                 if (!IsValidWebhookUrl(url)) {
@@ -61,19 +64,41 @@ namespace ValheimEnforcer.modules.notifications {
                 case NotificationCategory.ServerStatus: return ValConfig.DiscordWebhookUrlServerStatus.Value;
                 case NotificationCategory.Moderation: return ValConfig.DiscordWebhookUrlModeration.Value;
                 case NotificationCategory.ModMismatch: return ValConfig.DiscordWebhookUrlModMismatch.Value;
+                case NotificationCategory.Chat: return ValConfig.DiscordWebhookUrlChat.Value;
                 default: return null;
             }
         }
 
         /// <summary>
-        /// Where a category's messages go: its own webhook if it has one, otherwise the shared WebhookUrl.
+        /// Where a category's messages go: its own webhook if it has one, otherwise the shared WebhookUrl - except
+        /// for chat, which is never posted to a channel that was not picked for it.
         /// Read fresh on every send rather than cached at startup, so an edit to the config file takes effect
         /// as soon as the file watcher reloads it.
         /// </summary>
         internal static string ResolveUrl(NotificationCategory category) {
             string url = CategoryUrl(category);
-            if (string.IsNullOrWhiteSpace(url)) { url = ValConfig.DiscordWebhookUrl.Value; }
+            if (string.IsNullOrWhiteSpace(url) && category != NotificationCategory.Chat) { url = ValConfig.DiscordWebhookUrl.Value; }
             return url;
+        }
+
+        /// <summary>Why chat cannot be posted, or null when it can.</summary>
+        internal static string ChatWebhookProblem() {
+            string url = ValConfig.DiscordWebhookUrlChat.Value;
+            if (string.IsNullOrWhiteSpace(url)) { return "WebhookUrlChat is not set"; }
+            if (!IsValidWebhookUrl(url)) { return "WebhookUrlChat is not a webhook URL (expected https://discord.com/api/webhooks/...)"; }
+            string[] others = {
+                ValConfig.DiscordWebhookUrl.Value, ValConfig.DiscordWebhookUrlPlayerActivity.Value, ValConfig.DiscordWebhookUrlServerStatus.Value,
+                ValConfig.DiscordWebhookUrlModeration.Value, ValConfig.DiscordWebhookUrlModMismatch.Value,
+            };
+            if (others.Any(other => IsValidWebhookUrl(other) && WebhookPath(other) == WebhookPath(url))) {
+                return "WebhookUrlChat is also used for notifications, and chat needs a webhook of its own";
+            }
+            return IsProxyUsable(out string proxyProblem) ? null : $"ProxyUrl is unusable ({proxyProblem})";
+        }
+
+        // The same webhook answers on discord.com and discordapp.com.
+        private static string WebhookPath(string url) {
+            return new Uri(url).AbsolutePath.Trim('/');
         }
 
         /// <summary>
@@ -239,36 +264,73 @@ namespace ValheimEnforcer.modules.notifications {
 
         internal static void SendAsync(NotificationCategory category, string body) {
             if (string.IsNullOrWhiteSpace(body) || !IsActive(category, out string url, out HttpClient client, out string via)) { return; }
-            Task.Run(() => Post(client, via, url, body));
+            Task.Run(async () => LogProblem(await Post(client, via, url, body).ConfigureAwait(false)));
         }
 
         internal static void SendSync(NotificationCategory category, string body) {
             if (string.IsNullOrWhiteSpace(body) || !IsActive(category, out string url, out HttpClient client, out string via)) { return; }
             try {
                 // Post() uses ConfigureAwait(false) throughout, so blocking here cannot deadlock on the Unity context.
-                Post(client, via, url, body).Wait(TimeSpan.FromSeconds(8));
+                Task<PostResult> post = Post(client, via, url, body);
+                if (post.Wait(TimeSpan.FromSeconds(8))) { LogProblem(post.Result); }
             } catch (Exception e) {
                 Logger.LogWarning($"Discord notifications: synchronous send failed: {e.Message}");
             }
         }
 
-        private static async Task Post(HttpClient client, string via, string url, string body) {
+        /// <summary>Posts chat lines for <see cref="ChatRelayQueue"/>, which decides when to try again. Never throws.</summary>
+        internal static Task<PostResult> PostChat(string lines) {
+            string problem = ChatWebhookProblem();
+            if (problem != null) { return Task.FromResult(new PostResult(PostOutcome.Unreachable, $"{problem}.")); }
+            string body = Build(NotificationEvent.ChatMessages, new Dictionary<string, string> { { "messages", lines } });
+            if (string.IsNullOrWhiteSpace(body)) { return Task.FromResult(new PostResult(PostOutcome.Rejected, "the chatMessages template is empty.")); }
+            string url = ValConfig.DiscordWebhookUrlChat.Value;
+            HttpClient client = Client(out string via);
+            return Task.Run(() => Post(client, via, url, body));
+        }
+
+        private static void LogProblem(PostResult result) {
+            if (result.Problem != null) { Logger.LogWarning($"Discord notifications: {result.Problem}"); }
+        }
+
+        private static async Task<PostResult> Post(HttpClient client, string via, string url, string body) {
             try {
-                using (StringContent content = new StringContent(body, Encoding.UTF8, "application/json")) {
-                    HttpResponseMessage resp = await client.PostAsync(url, content).ConfigureAwait(false);
-                    if (resp.StatusCode == HttpStatusCode.ProxyAuthenticationRequired) {
-                        // Only a proxy answers 407, so the template is not the thing to check.
-                        Logger.LogWarning("Discord notifications: the proxy refused the post (HTTP 407). Check the user name and password in ProxyUrl.");
-                    } else if (!resp.IsSuccessStatusCode) {
-                        // The template passed the load-time check, so a rejection here is Discord objecting to
-                        // the document's content rather than its syntax - an embed over length, or a field it
-                        // does not recognise. Naming the status is the only clue an admin gets.
-                        Logger.LogWarning($"Discord notifications: webhook returned HTTP {(int)resp.StatusCode}. Check the template for this event against Discord's webhook reference.");
-                    }
+                using (StringContent content = new StringContent(body, Encoding.UTF8, "application/json"))
+                using (HttpResponseMessage resp = await client.PostAsync(url, content).ConfigureAwait(false)) {
+                    return Read(resp);
                 }
             } catch (Exception e) {
-                Logger.LogWarning($"Discord notifications: send failed{via}: {Describe(e)}");
+                return new PostResult(PostOutcome.Unreachable, $"send failed{via}: {Describe(e)}.");
             }
+        }
+
+        private static PostResult Read(HttpResponseMessage resp) {
+            int status = (int)resp.StatusCode;
+            if (resp.IsSuccessStatusCode) {
+                bool limitReached = Header(resp, "X-RateLimit-Remaining") == 0;
+                return new PostResult(PostOutcome.Sent, wait: limitReached ? Header(resp, "X-RateLimit-Reset-After") ?? 0 : 0);
+            }
+            if (status == 429) {
+                return new PostResult(PostOutcome.RateLimited, "Discord is limiting posts to this webhook (HTTP 429).",
+                    Header(resp, "X-RateLimit-Reset-After") ?? Header(resp, "Retry-After") ?? 0);
+            }
+            if (status == 401 || status == 403 || status == 404) {
+                return new PostResult(PostOutcome.WebhookGone, $"Discord refused the webhook (HTTP {status}). Check that it still exists and its URL is complete.");
+            }
+            // Only a proxy answers 407, so the template is not the thing to check.
+            if (resp.StatusCode == HttpStatusCode.ProxyAuthenticationRequired) {
+                return new PostResult(PostOutcome.Unreachable, "the proxy refused the post (HTTP 407). Check the user name and password in ProxyUrl.");
+            }
+            if (status >= 500) { return new PostResult(PostOutcome.Unreachable, $"Discord is not working properly (HTTP {status})."); }
+            // The template passed the load-time check, so a rejection here is Discord objecting to the document's
+            // content rather than its syntax - an embed over length, or a field it does not recognise. Naming the
+            // status is the only clue an admin gets.
+            return new PostResult(PostOutcome.Rejected, $"webhook returned HTTP {status}. Check the template for this event against Discord's webhook reference.");
+        }
+
+        private static double? Header(HttpResponseMessage resp, string name) {
+            return resp.Headers.TryGetValues(name, out IEnumerable<string> values)
+                && double.TryParse(values.First(), NumberStyles.Float, CultureInfo.InvariantCulture, out double number) ? number : (double?)null;
         }
 
         // HttpClient wraps the actual failure - a refused connection, a proxy that could not reach Discord - in an

@@ -48,6 +48,7 @@
 #   structureFlagged   {player} {playerId} {prefab} {position} {reason} {creator} {health}
 #                      {count} {action}
 #   cheatSuspected     {player} {playerId} {tool} {detail} {reason}
+#   chatMessages       {messages}
 #
 # {statusColor} is green after a clean logout and amber after a crash or timeout.
 # A name that is not a placeholder is left in the message exactly as typed, so a mistyped one
@@ -55,6 +56,10 @@
 #
 # Values are escaped before they go in, so a player name containing a quote cannot break the
 # document, and are truncated if they are long enough to hit Discord's own limits.
+#
+# {messages} is one or more lines of chat, up to 1800 characters of the 2000 Discord allows in
+# "content". In chatMessages, "allowed_mentions" keeps players from pinging anyone and "flags": 4
+# keeps their links from showing a preview.
 #
 # MENTIONS ONLY PING FROM "content". Discord never resolves one inside an embed. Use
 # <@&ROLEID> for a role and <@USERID> for a person - and note that @everyone works here too, on
@@ -224,4 +229,11 @@ cheatSuspected: |
         {"name": "Host ID", "value": "{playerId}", "inline": false}
       ]
     }]
+  }
+
+chatMessages: |
+  {
+    "content": "{messages}",
+    "allowed_mentions": {"parse": []},
+    "flags": 4
   }
